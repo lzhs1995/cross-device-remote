@@ -33,7 +33,7 @@ xdev mplus m1.inp m2.inp m3.inp m4.inp --input shared.dat --out ./results/batch 
 xdev mplus --resume ./results/batch      # Mac 端等待中斷後接著看同一批，不重新提交
 ```
 
-整批是一個[具名任務](../docs/concurrency.md#named-task-lifecycle)：本機先凍結意圖（每個 `.inp` 與共用檔的 SHA、池正文、原樣 RUNNER），原子預約名字、逐檔上傳各留回執、只啟動一次。Windows 本機程序池依准入同時起跑，每輪一個唯讀狀態作業看全部模型，先跑完的先用 `pull-dir` 取回到 `OUT/<檔名>/`；遠端 zip 只在本機全部核完後才刪，結果 UNKNOWN 時保留 zip 與 claim、不重取。最多 100 個模型，模型加共用檔最多 128 個。
+整批是一個[具名任務](../docs/concurrency.md#named-task-lifecycle)（單一 `.inp` 若顯式帶 `--batch` 或任何池參數如 `--jobs`、`--cpu-budget`、`--model-timeout` 等，同樣切入本批次池而非舊單模型入口）：本機先原子認領輸出目錄（`_xdev_mplus_batch.claim.json`）並凍結意圖（僅解析實際 `ANALYSIS:` 段的 `PROCESSORS`、每個 `.inp` 與共用檔的 SHA、池正文、原樣 RUNNER），原子預約名字、逐檔上傳各留回執、只啟動一次。Windows 本機程序池依准入同時起跑，每輪一個唯讀狀態作業看全部模型，先跑完的先用 `pull-dir` 取回到 `OUT/<檔名>/`；遠端 zip 只在本機全部核完後才刪，結果 UNKNOWN 時保留 zip 與 claim、不重取。最多 100 個模型，模型加共用檔最多 128 個。
 
 - 隔離：每個模型獨占工作目錄與 `TEMP`／`TMP`。共用資料只傳一份，以唯讀硬連結放進各模型目錄，結束時核原檔 SHA；`SAVEDATA`、`MONTECARLO`／`DATA IMPUTATION` 的 `SAVE`／`RESULTS` 寫到共用檔名的模型，上傳前整批拒絕。
 - 成功：退出碼 0、`.out` 無 `*** ERROR`／`n ERROR(S) FOUND`／`DID NOT TERMINATE NORMALLY`、正常終止（Monte Carlo 要完成數＝要求數）、取回完成，四項都要。命令退出碼 0＝全部模型通過且共用檔未變；1＝有模型失敗；7＝有結果 UNKNOWN；124＝`--max` 到時，Windows 照跑，用 `--resume OUT` 接著看。

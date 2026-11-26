@@ -41,10 +41,11 @@ assert not b.check_out("   1 ERROR(S) FOUND IN THE INPUT INSTRUCTIONS\n" + NORMA
 assert not b.check_out("THE MODEL ESTIMATION DID NOT TERMINATE NORMALLY due to an error\n")["ok"]
 assert b.check_out("0 ERROR(S) FOUND IN THE INPUT INSTRUCTIONS\n" + NORMAL)["ok"]
 
-# PROCESSORS：取第一个数；注释里的不算；缺省 1
+# PROCESSORS：只认实际 ANALYSIS 段，取第一个数；注释和非 ANALYSIS 段里的都不算；缺省 1
 assert b.inp_processors("ANALYSIS:\n  PROCESSORS = 4 2;") == 4
 assert b.inp_processors("analysis: type=general; processors are 3;") == 3
-assert b.inp_processors("! PROCESSORS = 8;\nPROC = 2;") == 2
+assert b.inp_processors("! PROCESSORS = 8;\nANALYSIS: PROC = 2;") == 2
+assert b.inp_processors("! PROCESSORS = 8;\nPROC = 2;") == 1
 assert b.inp_processors("TITLE: process IS fine;") == 1
 
 # 准入参数：有限数字，越界/非数/布尔/小数作业数一律拒绝；省略 jobs/cpu_budget 交 Windows 端按模型数与 CPU 定

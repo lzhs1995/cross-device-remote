@@ -316,6 +316,12 @@ def member_status(directory, member):
     if len({record["status"] for record in terminals}) > 1:
         return {"member_id": member["member_id"], "job_id": member["job_id"], "status": "UNKNOWN",
                 "terminal_conflict": True, "message": "Conflicting exact original async terminal outcomes"}
+    ownership_conflicts = [record for record in records if record.get("ownership_conflict") is True]
+    if ownership_conflicts:
+        latest_conflict = ownership_conflicts[-1]
+        return {"member_id": member["member_id"], "job_id": member["job_id"], "status": "UNKNOWN",
+                "ownership_conflict": True,
+                "message": latest_conflict.get("message", "Cannot prove original submit ownership")}
     pending_submits = [record for record in latest_requests.values()
                        if record["payload"].get("async") is True and not transport_completed(record)]
     if pending_submits:
@@ -517,6 +523,18 @@ def submit(directory, state, binding, intent, args):
     current = [member_status(directory, member) for member in intent["members"]]
     if any(item["status"] in ("UNKNOWN", "FAILED") for item in current):
         return
+    ownership_failed = False
+    for member, item in zip(intent["members"], current):
+        if item["status"] == "PENDING":
+            continue
+        try:
+            original_submission(directory, state, intent, member)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            event(directory, member, "UNKNOWN", ownership_conflict=True,
+                  message=f"Cannot prove original submit ownership: {exc}")
+            ownership_failed = True
+    if ownership_failed:
+        return
     available = intent["contract"]["batch_concurrency"] - sum(item["status"] in ("SUBMITTED", "RUNNING") for item in current)
     for member, status in zip(intent["members"], current):
         if available <= 0:
@@ -562,8 +580,10 @@ def poll(directory, state, binding, intent, args):
             continue
         try:
             original_submission(directory, state, intent, member)
-        except (OSError, ValueError, KeyError) as exc:
-            current = event(directory, member, "UNKNOWN", message=f"Cannot prove original submit ownership: {exc}")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            if not current.get("ownership_conflict"):
+                current = event(directory, member, "UNKNOWN", ownership_conflict=True,
+                                message=f"Cannot prove original submit ownership: {exc}")
             reconciled[member["member_id"]] = (current, ["UNKNOWN_ORIGINAL_OWNERSHIP"])
             continue
         reconciled[member["member_id"]] = reconcile_outstanding(directory, state, member)
@@ -587,8 +607,8 @@ def merge(directory, state, intent):
     rows = []
     for member in intent["members"]:
         current = member_status(directory, member)
-        if current.get("terminal_conflict"):
-            raise ValueError("Merge rejected: conflicting exact original async terminal evidence")
+        if current.get("terminal_conflict") or current.get("ownership_conflict"):
+            raise ValueError("Merge rejected: conflicting exact original async terminal or ownership evidence")
         if current["status"] != "SUCCEEDED":
             return False
         original_submission(directory, state, intent, member)

@@ -559,11 +559,14 @@ def pull(remote: str, local: str, overwrite: bool = False, quiet: bool = False) 
             while size is None or offset < size:
                 rc, out, err, job = tx.call('chunk', _chunk_script(remote, offset, size is None), timeout=300)
                 rows = emitted(out)
-                if rc != 0 or len(rows) != 1 or rows[0].get('ok') is not True:
+                if rc != 0 or len(rows) != 1 or (isinstance(rows[0], dict) and rows[0].get('ok') is not True):
                     settled = rc != 124
                     tx.finish('FAILED' if settled else 'UNKNOWN', job_id=job, part=str(part), offset=offset)
                     return fail(f'XDEV_PULL_FAILED rc={rc} job={job} receipt={tx.root} {(out + err)[-800:]}', rc or 1)
                 row = rows[0]
+                if not isinstance(row, dict):
+                    tx.finish('INVALID_CHUNK', job_id=job, part=str(part), offset=offset, reason='NON_OBJECT_RECEIPT')
+                    return fail(f'XDEV_PULL_INVALID_CHUNK job={job} receipt={tx.root}', 5)
                 try:
                     block = base64.b64decode(row['b64'], validate=True)
                     valid = (type(row['size']) is int and row['size'] >= 0

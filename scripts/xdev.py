@@ -55,9 +55,9 @@ def main(argv=None) -> int:
     p = sub.add_parser("mplus", help="push one or more .inp (+data), run them on Windows at the same time, pull results, check each .out")
     p.add_argument("inp", nargs="*")
     p.add_argument("--input", action="append", default=[], help="data file shared by every model (uploaded once)")
-    p.add_argument("--out", help="local result dir; with 2+ models (or --batch) each model lands in OUT/<inp stem>/")
+    p.add_argument("--out", help="local result dir; with 2+ models, --batch or any pool option each model lands in OUT/<inp stem>/")
     p.add_argument("--max", type=int, default=3600, help="seconds to follow here; a running batch continues on Windows")
-    p.add_argument("--batch", action="store_true", help="use the batch layout and pool even for a single .inp")
+    p.add_argument("--batch", action="store_true", help="use the batch layout and pool even for a single .inp with default pool limits")
     p.add_argument("--jobs", type=int, help="models running at once in this batch (default: number of models)")
     # 以下是 BATCH_ONLY 池的参数：默认值在 xdev_mplus_batch.limits()；--native 路线显式给了就拒绝
     p.add_argument("--cpu-budget", type=int, help="pool: sum of PROCESSORS over running models, first model included (default: Windows logical CPUs - 2)")
@@ -120,20 +120,23 @@ def main(argv=None) -> int:
         return xdev_tools.find_tools(a.write)
     if a.cmd == "rscript":
         return xdev_tools.rscript(a.script, a.input, a.out, a.arg, a.max)
+    pool = dict(cpu_budget=a.cpu_budget, mem_reserve_gib=a.mem_reserve_gib, model_mem_gib=a.model_mem_gib,
+                commit_reserve_gib=a.commit_reserve_gib, disk_reserve_gib=a.disk_reserve_gib,
+                model_timeout_s=a.model_timeout, admission_wait_s=a.admission_wait, priority=a.priority)
+    explicit_pool = a.jobs is not None or any(v is not None for v in pool.values())
     if a.resume:
+        if a.inp or a.input or a.out or a.batch or a.native or a.deadline is not None or explicit_pool:
+            ap.error("--resume OUT only accepts --max; do not combine with .inp, --out, --native or pool options")
         import xdev_mplus_batch
         return xdev_mplus_batch.resume(a.resume, a.max)
     if not a.inp or not a.out:
         ap.error("mplus needs at least one .inp and --out (or --resume OUT)")
-    pool = dict(cpu_budget=a.cpu_budget, mem_reserve_gib=a.mem_reserve_gib, model_mem_gib=a.model_mem_gib,
-                commit_reserve_gib=a.commit_reserve_gib, disk_reserve_gib=a.disk_reserve_gib,
-                model_timeout_s=a.model_timeout, admission_wait_s=a.admission_wait, priority=a.priority)
     if a.native:
         import xdev_mplus_native
         return xdev_mplus_native.run(a.inp, a.input, a.out, a.max, a.native, deadline_s=a.deadline, jobs=a.jobs, **pool)
     if a.deadline is not None:
         ap.error("--deadline belongs to --native; the pool uses --model-timeout")
-    if len(a.inp) > 1 or a.batch:
+    if len(a.inp) > 1 or a.batch or explicit_pool:
         import xdev_mplus_batch
         return xdev_mplus_batch.run(a.inp, a.input, a.out, a.max, jobs=a.jobs,
                                     **{k: v for k, v in pool.items() if v is not None})

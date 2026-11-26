@@ -16,11 +16,14 @@ GeneralBatchAdmission（长寿命 Python 原 owner 持有进程与 Job 句柄）
 Mplus 子进程的优先级（--priority，默认 Normal）和关闭 EcoQoS 只作用于本批次池起的 Mplus，冻结在 BODY.ps1 里；
 RUNNER 和其他 Stata/R/detach 任务不变。
 """
+import contextlib
 import fnmatch
 import json
 import math
+import os
 import re
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path, PureWindowsPath
@@ -30,7 +33,12 @@ from xdev_core import emitted, fail, ps_quote, run_ps
 from xdev_files import pull_dir
 
 MANIFEST = "_xdev_mplus_batch.json"
+CLAIM = "_xdev_mplus_batch.claim.json"
+CLAIM_SCHEMA = "xdev-mplus-batch-claim-v1"
+LOCK = "_xdev_mplus_batch.lock"
 SCHEMA = "xdev-mplus-batch-v2"
+_LOCK_GUARD = threading.Lock()
+_HELD_DIRS: set[str] = set()
 PRIORITIES = ("Normal", "AboveNormal", "BelowNormal", "inherit")
 MAX_MODELS = 100
 SCOPE = {"capacity_scope": "BATCH_ONLY", "external_host_admission_enforced_by_xdev": False,
@@ -54,24 +62,151 @@ def check_out(text: str) -> dict:
     return {"ok": ok, "terminated_normally": normal, "monte_carlo": mc, "mplus_errors": errors[:10]}
 
 
+_DATA_SUBCOMMANDS = {"IMPUTATION", "WIDETOLONG", "LONGTOWIDE", "TWOPART", "MISSING", "SURVIVAL", "COHORT"}
+_HEADER_AT = re.compile(r"[ \t]*([A-Za-z]+(?:[ \t]+[A-Za-z0-9_.-]+)?)[ \t]*:")
+
+
 def _strip_comments(text: str) -> str:
-    # Mplus 注释以 ! 开头到行尾
-    return "\n".join(ln.split("!", 1)[0] for ln in text.splitlines())
+    # Mplus 注释以引号外的 ! 开头到行尾；引号内的 !（如数据文件名）保留原样。
+    out = []
+    for ln in text.splitlines():
+        quote = None
+        cut = len(ln)
+        for idx, ch in enumerate(ln):
+            if quote is None:
+                if ch in ('"', "'"):
+                    quote = ch
+                elif ch == "!":
+                    cut = idx
+                    break
+            elif ch == quote:
+                quote = None
+        out.append(ln[:cut])
+    return "\n".join(out)
 
 
-def inp_processors(text: str) -> int:
-    """PROCESSORS = 4; / PROCESSORS ARE 4 2; 取第一个数，缺省 1。"""
-    m = re.search(r"\bPROC[A-Z]*\s*(?:=|\bARE\b|\bIS\b)\s*(\d+)", _strip_comments(text), flags=re.I)
-    return max(1, int(m.group(1))) if m else 1
+def _canonical_command(raw_head: str) -> str | None:
+    parts = raw_head.strip().split()
+    if not parts or len(parts) > 2 or len(parts[0]) < 4:
+        return None
+    first = parts[0].upper()
+    if len(parts) == 2:
+        second = parts[1].upper()
+        if first == "DATA" and second in _DATA_SUBCOMMANDS:
+            return f"DATA {second}"
+        if "MODEL".startswith(first):
+            return f"MODEL {second}"
+        return None
+    for full, canonical in (("TITLE", "TITLE"), ("DATA", "DATA"), ("VARIABLES", "VARIABLE"), ("VARIABLE", "VARIABLE"),
+                            ("DEFINE", "DEFINE"), ("ANALYSIS", "ANALYSIS"), ("MODEL", "MODEL"), ("OUTPUT", "OUTPUT"),
+                            ("SAVEDATA", "SAVEDATA"), ("PLOT", "PLOT"), ("MONTECARLO", "MONTECARLO")):
+        if full.startswith(first):
+            return canonical
+    return None
 
 
 def _sections(text: str):
-    """按行首的 Mplus 命令名（`SAVEDATA:`、`DATA IMPUTATION:` 这类）切段。"""
+    """按引号外的顶层 Mplus 命令头切段；TITLE 段只在新行遇到下一个合法命令头时结束。"""
     text = _strip_comments(text)
-    marks = list(re.finditer(r"^[ \t]*([A-Za-z]+(?:[ \t]+[A-Za-z]+)?)[ \t]*:", text, flags=re.M))
-    for i, m in enumerate(marks):
-        end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
-        yield re.sub(r"\s+", " ", m.group(1)).upper(), text[m.end():end]
+    marks = []
+    cur_head = None
+    at_line_start = True
+    after_semi = False
+    quote = None
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            elif ch == "\n":
+                quote = None
+                at_line_start = True
+                after_semi = False
+            i += 1
+            continue
+        if at_line_start or (after_semi and cur_head != "TITLE"):
+            m = _HEADER_AT.match(text, i)
+            if m:
+                canon = _canonical_command(m.group(1))
+                if canon is not None:
+                    marks.append((i, m.end(), canon))
+                    cur_head = canon
+                    i = m.end()
+                    at_line_start = False
+                    after_semi = False
+                    continue
+        if ch in ('"', "'"):
+            quote = ch
+            at_line_start = False
+            after_semi = False
+        elif ch == "\n":
+            at_line_start = True
+            after_semi = False
+        elif ch == ";":
+            at_line_start = False
+            after_semi = True
+        elif ch not in (" ", "\t", "\r"):
+            at_line_start = False
+            after_semi = False
+        i += 1
+    for idx, (_, body_start, head) in enumerate(marks):
+        end = marks[idx + 1][0] if idx + 1 < len(marks) else n
+        yield head, text[body_start:end]
+
+
+def _split_statements(body: str) -> list[str]:
+    stmts, start, quote = [], 0, None
+    for idx, ch in enumerate(body):
+        if quote is None:
+            if ch in ('"', "'"):
+                quote = ch
+            elif ch == "\n":
+                quote = None
+            elif ch == ";":
+                stmts.append(body[start:idx])
+                start = idx + 1
+        elif ch in (quote, "\n"):
+            quote = None
+    stmts.append(body[start:])
+    return stmts
+
+
+def _is_proc_keyword(word: str) -> bool:
+    return len(word) >= 4 and "PROCESSORS".startswith(word.upper())
+
+
+def inp_processors(text: str) -> int:
+    """只解析实际 ANALYSIS 段的合法 PROCESSORS 语句（= / IS / ARE，支持 N、N M、N(M)、N(STARTS)）；
+    TITLE/DATA/VARIABLE/MODEL 等非 ANALYSIS 段一律不计，缺省 1；重复段、重复声明或畸形值显式拒绝。"""
+    analysis_bodies = [body for head, body in _sections(text) if head == "ANALYSIS"]
+    if not analysis_bodies:
+        return 1
+    if len(analysis_bodies) > 1:
+        raise ValueError("multiple ANALYSIS sections in .inp; cannot determine PROCESSORS unambiguously")
+    found = []
+    for raw_stmt in _split_statements(analysis_bodies[0]):
+        stmt = raw_stmt.strip()
+        if not stmt:
+            continue
+        lead = re.match(r"[A-Za-z_][A-Za-z0-9_]*", stmt)
+        lead_is_proc = bool(lead and _is_proc_keyword(lead.group(0)))
+        embedded_proc = any(_is_proc_keyword(m.group(1))
+                            for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|\bIS\b|\bARE\b)", stmt, flags=re.I))
+        if not lead_is_proc and not embedded_proc:
+            continue
+        m = re.fullmatch(
+            r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|\bIS\b|\bARE\b)\s*"
+            r"([1-9]\d*)(?:\s+[1-9]\d*|\s*\(\s*(?:[1-9]\d*|STARTS)\s*\))?",
+            stmt,
+            flags=re.I,
+        )
+        if not m or not _is_proc_keyword(m.group(1)):
+            raise ValueError(f"invalid or ambiguous PROCESSORS statement in ANALYSIS: {stmt!r}")
+        found.append(int(m.group(2)))
+    if len(found) > 1:
+        raise ValueError("duplicate PROCESSORS statements in ANALYSIS")
+    return found[0] if found else 1
 
 
 def written_names(text: str) -> list:
@@ -420,8 +555,8 @@ Emit @{{ ok = $true; now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); runner 
 """
     rc, out, err, i = run_ps(script, timeout=60, wait=240, quiet=True)
     rows = emitted(out)
-    if rc != 0 or len(rows) != 1 or not rows[0].get("ok"):
-        why = rows[0].get("reason") if len(rows) == 1 else None
+    if rc != 0 or len(rows) != 1 or not isinstance(rows[0], dict) or not rows[0].get("ok"):
+        why = rows[0].get("reason") if len(rows) == 1 and isinstance(rows[0], dict) else None
         return {"ok": False, "fatal": why == "TASK_BINDING_MISMATCH", "reason": f"rc={rc} job={i} {why or (out + err)[-400:]}"}
     r = rows[0]
     states, bad = {}, []
@@ -445,10 +580,138 @@ Emit @{{ ok = $true; now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); runner 
     return {"ok": True, "now": r.get("now"), "pool": pool, "states": states, "runner": r.get("runner"), "job": i}
 
 
-def _save(man: dict, out_dir: Path) -> None:
-    tmp = out_dir / (MANIFEST + ".part")
-    tmp.write_text(json.dumps(man, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(out_dir / MANIFEST)
+def _write_new_json(path: Path, value: dict) -> None:
+    if path.is_symlink():
+        raise RuntimeError(f"refusing symlink metadata path: {path}")
+    raw = (json.dumps(value, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _read_claim(out_dir: Path) -> dict:
+    claim_path = out_dir / CLAIM
+    if claim_path.is_symlink() or not claim_path.is_file():
+        raise ValueError(f"invalid claim file: {claim_path}")
+    doc = json.loads(claim_path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or doc.get("schema") != CLAIM_SCHEMA or not isinstance(doc.get("batch"), str) or not doc["batch"]:
+        raise ValueError(f"corrupt claim file: {claim_path}")
+    return doc
+
+
+def _claim_new_output(out_dir: Path, batch_name: str, manifest_schema: str) -> None:
+    _write_new_json(out_dir / CLAIM, {"schema": CLAIM_SCHEMA, "batch": batch_name,
+                                      "manifest_schema": manifest_schema, "pid": os.getpid(),
+                                      "claimed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
+
+
+def _adopt_or_verify_claim(out_dir: Path, man: dict) -> None:
+    batch_name = man.get("batch")
+    if not isinstance(batch_name, str) or not batch_name:
+        raise ValueError("manifest missing batch identifier")
+    claim_path = out_dir / CLAIM
+    if claim_path.is_symlink():
+        raise RuntimeError(f"claim path is a symlink: {claim_path}")
+    if not claim_path.exists():
+        try:
+            _claim_new_output(out_dir, batch_name, str(man.get("schema") or SCHEMA))
+            return
+        except FileExistsError:
+            pass
+    doc = _read_claim(out_dir)
+    if doc["batch"] != batch_name:
+        raise RuntimeError(f"output claim belongs to batch {doc['batch']}, not {batch_name}")
+
+
+@contextlib.contextmanager
+def _batch_lock(out_dir: Path):
+    """同一输出目录上的活动 run/resume 单写者互斥（同进程线程锁 + 跨进程文件锁，非阻塞失败闭合）。"""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    key = str(out_dir.resolve())
+    with _LOCK_GUARD:
+        if key in _HELD_DIRS:
+            yield False
+            return
+        _HELD_DIRS.add(key)
+    stream = None
+    os_locked = False
+    try:
+        lock_path = out_dir / LOCK
+        if lock_path.is_symlink():
+            yield False
+            return
+        stream = lock_path.open("a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                if stream.seek(0, os.SEEK_END) == 0:
+                    stream.write(b"0")
+                    stream.flush()
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os_locked = True
+        except OSError:
+            yield False
+            return
+        yield True
+    finally:
+        if stream is not None:
+            if os_locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        stream.seek(0)
+                        msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            stream.close()
+        with _LOCK_GUARD:
+            _HELD_DIRS.discard(key)
+
+
+def _save(man: dict, out_dir: Path, *, initial: bool = False) -> None:
+    _adopt_or_verify_claim(out_dir, man)
+    dst = out_dir / MANIFEST
+    if dst.is_symlink():
+        raise RuntimeError(f"manifest path is a symlink: {dst}")
+    if not initial and dst.exists():
+        existing = json.loads(dst.read_text(encoding="utf-8"))
+        if not isinstance(existing, dict) or existing.get("batch") != man.get("batch"):
+            raise RuntimeError(f"existing manifest belongs to {existing.get('batch') if isinstance(existing, dict) else 'invalid'}, not {man.get('batch')}")
+    tmp = out_dir / f".{MANIFEST}.part.{os.getpid()}.{uuid.uuid4().hex}"
+    raw = json.dumps(man, ensure_ascii=False, indent=1).encode("utf-8")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if initial:
+            if dst.exists():
+                raise FileExistsError(f"manifest already exists: {dst}")
+            try:
+                os.link(tmp, dst)
+            except OSError:
+                # 若文件系统不支持硬链接，已在独占锁与 O_EXCL claim 保护下回退新建检查
+                if dst.exists():
+                    raise FileExistsError(f"manifest already exists: {dst}")
+                os.replace(tmp, dst)
+        else:
+            os.replace(tmp, dst)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def _ts(iso: str) -> float:
@@ -636,8 +899,20 @@ def follow(man: dict, out_dir: Path, max_seconds: int) -> int:
     return _finish(man, out_dir, t0)
 
 
+def _output_precheck(out_dir: Path, models: list) -> int | None:
+    if (out_dir / MANIFEST).exists() or (out_dir / MANIFEST).is_symlink():
+        return fail(f"XDEV_MPLUS_REFUSED {out_dir / MANIFEST} exists; continue it with --resume {out_dir} or pick a new --out", 3)
+    if (out_dir / CLAIM).exists() or (out_dir / CLAIM).is_symlink():
+        return fail(f"XDEV_MPLUS_REFUSED {out_dir / CLAIM} already claims {out_dir}; inspect or --resume {out_dir}", 3)
+    busy = [m["key"] for m in models
+            if (out_dir / m["key"]).exists() or (out_dir / f".{m['key']}.xdev-claim.json").exists()]
+    if busy:
+        return fail(f"XDEV_MPLUS_REFUSED local model dirs or claims already exist under {out_dir}: {busy}", 3)
+    return None
+
+
 def run(inps: list, inputs: list, out: str, max_seconds: int, **options) -> int:
-    """options 见 limits()。先在本机落清单，再交给 W1 task_submit；任何一步结果未知都只能 --resume 观察原次。"""
+    """options 见 limits()。先原子独占输出根并落清单，再交给 W1 task_submit；任何一步结果未知都只能 --resume 观察原次。"""
     from xdev_tools import _tool
     out_dir = Path(out).expanduser()
     try:
@@ -651,59 +926,87 @@ def run(inps: list, inputs: list, out: str, max_seconds: int, **options) -> int:
             raise ValueError(f"pool body is {len(command.encode())} bytes; split the batch")
     except ValueError as exc:
         return fail(f"XDEV_MPLUS_REFUSED {exc}", 2)
-    if (out_dir / MANIFEST).exists():
-        return fail(f"XDEV_MPLUS_REFUSED {out_dir / MANIFEST} exists; continue it with --resume {out_dir} or pick a new --out", 3)
-    busy = [m["key"] for m in pl["models"]
-            if (out_dir / m["key"]).exists() or (out_dir / f".{m['key']}.xdev-claim.json").exists()]
-    if busy:
-        return fail(f"XDEV_MPLUS_REFUSED local model dirs or claims already exist under {out_dir}: {busy}", 3)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    name = pl["batch"]
-    man = {**pl, "limits": lim, "mplus": mplus, "submitted_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-           "task": {"name": name, "remote_dir": pl["remote_dir"], "state": "SUBMITTING"},
-           "states": {}, "seen": {}, "results": {}}
-    _save(man, out_dir)
-    sub = xdev_tasks.task_submit([m["local_inp"] for m in pl["models"]] + [s["local"] for s in pl["shared"]], command, name)
-    _record_task(man, sub)
-    _save(man, out_dir)
-    if not sub.get("ok"):
-        if sub.get("state") == "REFUSED":
-            return fail(f"XDEV_MPLUS_REFUSED {json.dumps(sub, ensure_ascii=False)}", sub.get("rc") or 2)
-        return fail(f"XDEV_MPLUS_START_UNKNOWN {name} stage={sub.get('stage')} state={sub.get('state')} {sub.get('reason')};"
-                    f" observe with: xdev mplus --resume {out_dir} (never resubmits)", 7)
-    print(f"XDEV_MPLUS_SUBMITTED {name} models={len(pl['models'])} out={out_dir}", file=sys.stderr)
-    return follow(man, out_dir, max_seconds)
+    refused_rc = _output_precheck(out_dir, pl["models"])
+    if refused_rc is not None:
+        return refused_rc
+    with _batch_lock(out_dir) as locked:
+        if not locked:
+            return fail(f"XDEV_MPLUS_REFUSED {out_dir} is already in use by another batch operation", 3)
+        refused_rc = _output_precheck(out_dir, pl["models"])
+        if refused_rc is not None:
+            return refused_rc
+        name = pl["batch"]
+        try:
+            _claim_new_output(out_dir, name, SCHEMA)
+            man = {**pl, "limits": lim, "mplus": mplus, "submitted_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                   "task": {"name": name, "remote_dir": pl["remote_dir"], "state": "SUBMITTING"},
+                   "states": {}, "seen": {}, "results": {}}
+            _save(man, out_dir, initial=True)
+        except (FileExistsError, OSError, ValueError, RuntimeError) as exc:
+            return fail(f"XDEV_MPLUS_REFUSED cannot claim {out_dir}: {exc}", 3)
+        sub = xdev_tasks.task_submit([m["local_inp"] for m in pl["models"]] + [s["local"] for s in pl["shared"]], command, name)
+        _record_task(man, sub)
+        _save(man, out_dir)
+        if not sub.get("ok"):
+            if sub.get("state") == "REFUSED":
+                return fail(f"XDEV_MPLUS_REFUSED {json.dumps(sub, ensure_ascii=False)}", sub.get("rc") or 2)
+            return fail(f"XDEV_MPLUS_START_UNKNOWN {name} stage={sub.get('stage')} state={sub.get('state')} {sub.get('reason')};"
+                        f" observe with: xdev mplus --resume {out_dir} (never resubmits)", 7)
+        print(f"XDEV_MPLUS_SUBMITTED {name} models={len(pl['models'])} out={out_dir}", file=sys.stderr)
+        return follow(man, out_dir, max_seconds)
 
 
 def resume(out: str, max_seconds: int) -> int:
     """接回 OUT 里的原批次。原预约还没启动时，按 W1 task_resume 只上传未尝试的输入并启动一次；原次未知的不重放。"""
+    if type(max_seconds) is not int or max_seconds < 0:
+        return fail(f"XDEV_MPLUS_REFUSED --max must be a whole number of seconds >= 0, got {max_seconds!r}", 2)
     out_dir = Path(out).expanduser()
-    try:
-        man = json.loads((out_dir / MANIFEST).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return fail(f"XDEV_MPLUS_NO_MANIFEST {out_dir / MANIFEST}: {exc}", 3)
-    if man.get("schema") == "xdev-mplus-native-v1":
-        import xdev_mplus_native
-        return xdev_mplus_native.resume(man, out_dir, max_seconds)
-    if man.get("schema") != SCHEMA:
-        return fail(f"XDEV_MPLUS_REFUSED {out_dir / MANIFEST} is {man.get('schema')}; batches before v2 were not W1 tasks"
-                    " and stay as recorded", 3)
-    name = man["task"]["name"]
-    owner = _journal_owner(name)
-    if owner is None or man["task"].get("owner") not in (None, owner):
-        return fail(f"XDEV_MPLUS_BINDING_FAILED {name}: local task journal missing or changed; nothing resumed", 7)
-    man["task"]["owner"] = owner
-    if "final" not in man["task"]:
-        ts = xdev_tasks.task_status(name)
-        man["task"]["resume_status"] = {k: ts.get(k) for k in ("ok", "state", "rc", "reason", "upload_status", "job_id")}
-        if ts.get("ok") and ts.get("state") == "RESERVED":
-            _record_task(man, xdev_tasks.task_resume(name))
-            _save(man, out_dir)
-            if not man["task"].get("ok"):
-                return fail(f"XDEV_MPLUS_START_UNKNOWN {name} {man['task'].get('state')} {man['task'].get('reason')}; nothing replayed", 7)
-        elif not ts.get("ok"):
-            _save(man, out_dir)
-            return fail(f"XDEV_MPLUS_TASK_UNKNOWN {name} {ts.get('state')} {ts.get('reason')}; original requests kept, nothing replayed",
-                        ts.get("rc") or 7)
-    _save(man, out_dir)
-    return follow(man, out_dir, max_seconds)
+    manifest_path, claim_path = out_dir / MANIFEST, out_dir / CLAIM
+    if not manifest_path.exists() and not manifest_path.is_symlink() and not claim_path.exists() and not claim_path.is_symlink():
+        return fail(f"XDEV_MPLUS_NO_MANIFEST {manifest_path}: missing", 3)
+    with _batch_lock(out_dir) as locked:
+        if not locked:
+            return fail(f"XDEV_MPLUS_BUSY {out_dir} is already being operated on; wait for the active run/resume", 3)
+        if manifest_path.is_symlink():
+            return fail(f"XDEV_MPLUS_BINDING_FAILED {manifest_path} is a symlink; nothing resumed", 7)
+        if not manifest_path.exists():
+            if claim_path.exists() or claim_path.is_symlink():
+                return fail(f"XDEV_MPLUS_CLAIM_UNRESOLVED {claim_path} exists without {MANIFEST}; preserve claim and inspect", 7)
+            return fail(f"XDEV_MPLUS_NO_MANIFEST {manifest_path}: missing", 3)
+        try:
+            man = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return fail(f"XDEV_MPLUS_NO_MANIFEST {manifest_path}: {exc}", 3)
+        if not isinstance(man, dict):
+            return fail(f"XDEV_MPLUS_NO_MANIFEST {manifest_path}: manifest must be a JSON object", 3)
+        if man.get("schema") not in (SCHEMA, "xdev-mplus-native-v1"):
+            return fail(f"XDEV_MPLUS_REFUSED {manifest_path} is {man.get('schema')}; batches before v2 were not W1 tasks"
+                        " and stay as recorded", 3)
+        if not isinstance(man.get("batch"), str) or not isinstance(man.get("task"), dict) or man["task"].get("name") != man["batch"]:
+            return fail(f"XDEV_MPLUS_BINDING_FAILED {manifest_path}: batch/task identity inconsistent; nothing resumed", 7)
+        try:
+            _adopt_or_verify_claim(out_dir, man)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return fail(f"XDEV_MPLUS_BINDING_FAILED {manifest_path}: {exc}; nothing resumed", 7)
+        if man.get("schema") == "xdev-mplus-native-v1":
+            import xdev_mplus_native
+            return xdev_mplus_native.resume(man, out_dir, max_seconds)
+        name = man["task"]["name"]
+        owner = _journal_owner(name)
+        if owner is None or man["task"].get("owner") not in (None, owner):
+            return fail(f"XDEV_MPLUS_BINDING_FAILED {name}: local task journal missing or changed; nothing resumed", 7)
+        man["task"]["owner"] = owner
+        if "final" not in man["task"]:
+            ts = xdev_tasks.task_status(name)
+            man["task"]["resume_status"] = {k: ts.get(k) for k in ("ok", "state", "rc", "reason", "upload_status", "job_id")}
+            if ts.get("ok") and ts.get("state") == "RESERVED":
+                _record_task(man, xdev_tasks.task_resume(name))
+                _save(man, out_dir)
+                if not man["task"].get("ok"):
+                    return fail(f"XDEV_MPLUS_START_UNKNOWN {name} {man['task'].get('state')} {man['task'].get('reason')}; nothing replayed", 7)
+            elif not ts.get("ok"):
+                _save(man, out_dir)
+                return fail(f"XDEV_MPLUS_TASK_UNKNOWN {name} {ts.get('state')} {ts.get('reason')}; original requests kept, nothing replayed",
+                            ts.get("rc") or 7)
+        _save(man, out_dir)
+        return follow(man, out_dir, max_seconds)

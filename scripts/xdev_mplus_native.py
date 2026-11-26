@@ -29,6 +29,8 @@ import xdev_mplus_batch as batch
 import xdev_tasks
 from xdev_core import emitted, fail, ps_quote, run_ps
 
+inp_processors = batch.inp_processors
+
 SCHEMA = "xdev-mplus-native-v1"
 BINDING_SCHEMA = "xdev-mplus-native-binding-v1"
 PLAN_SCHEMA = "native-general-batch-plan-v1"
@@ -379,8 +381,8 @@ Emit @{{ ok = $true; now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); runner 
 """
     rc, out, err, i = run_ps(script, timeout=60, wait=240, quiet=True)
     rows = emitted(out)
-    if rc != 0 or len(rows) != 1 or not rows[0].get("ok"):
-        why = rows[0].get("reason") if len(rows) == 1 else None
+    if rc != 0 or len(rows) != 1 or not isinstance(rows[0], dict) or not rows[0].get("ok"):
+        why = rows[0].get("reason") if len(rows) == 1 and isinstance(rows[0], dict) else None
         return {"ok": False, "fatal": why == "TASK_BINDING_MISMATCH", "reason": f"rc={rc} job={i} {why or (out + err)[-400:]}"}
     r = rows[0]
     wrapper = _parse(r.get("wrapper"))
@@ -868,6 +870,15 @@ def follow(man: dict, out_dir: Path, max_seconds: int) -> int:
     return conclude(man, out_dir, r, t0)
 
 
+def _native_precheck(out_dir: Path, models: list) -> int | None:
+    refused_rc = batch._output_precheck(out_dir, models)
+    if refused_rc is not None:
+        return refused_rc
+    if (out_dir / CONTROL_DIR).exists() or (out_dir / "_native_journal").exists():
+        return fail(f"XDEV_MPLUS_REFUSED local control/journal dirs already exist under {out_dir}", 3)
+    return None
+
+
 def run(inps: list, inputs: list, out: str, max_seconds: int, binding: str, deadline_s=None, jobs=None, **pool_options) -> int:
     """pool_options 是 BATCH_ONLY 池的参数；本路线没有对应语义，显式给了就整批拒绝而不是静默忽略。"""
     out_dir = Path(out).expanduser()
@@ -879,41 +890,48 @@ def run(inps: list, inputs: list, out: str, max_seconds: int, binding: str, dead
             raise ValueError(f"--max must be a whole number of seconds >= 0, got {max_seconds!r}")
         bound = load_binding(binding)
         pl, nplan, nconfig = native_plan(inps, inputs, bound, deadline_s, jobs)
+        raw_plan, raw_config = (canonical(nplan) + "\n").encode(), (canonical(nconfig) + "\n").encode()
+        plan_sha, config_sha = _sha_bytes(raw_plan), _sha_bytes(raw_config)
+        command = native_command(pl, bound, plan_sha, config_sha)
+        if len(command.encode()) > 60 * 1024:
+            raise ValueError(f"native body is {len(command.encode())} bytes; split the batch")
     except ValueError as exc:
         return fail(f"XDEV_MPLUS_REFUSED {exc}", 2)
-    if (out_dir / batch.MANIFEST).exists():
-        return fail(f"XDEV_MPLUS_REFUSED {out_dir / batch.MANIFEST} exists; continue it with --resume {out_dir} or pick a new --out", 3)
-    busy = [m["key"] for m in pl["models"]
-            if (out_dir / m["key"]).exists() or (out_dir / f".{m['key']}.xdev-claim.json").exists()]
-    if busy or (out_dir / CONTROL_DIR).exists() or (out_dir / "_native_journal").exists():
-        return fail(f"XDEV_MPLUS_REFUSED local model/control dirs or claims already exist under {out_dir}: {busy}", 3)
-    ctl = out_dir / CONTROL_DIR
-    ctl.mkdir(parents=True)
-    raw_plan, raw_config = (canonical(nplan) + "\n").encode(), (canonical(nconfig) + "\n").encode()
-    (ctl / PLAN_FILE).write_bytes(raw_plan)
-    (ctl / CONFIG_FILE).write_bytes(raw_config)
-    plan_sha, config_sha = _sha_bytes(raw_plan), _sha_bytes(raw_config)
-    command = native_command(pl, bound, plan_sha, config_sha)
-    if len(command.encode()) > 60 * 1024:
-        return fail(f"XDEV_MPLUS_REFUSED native body is {len(command.encode())} bytes; split the batch", 2)
-    name = pl["batch"]
-    man = {**pl, "binding": {"path": bound["path"], "sha256": bound["sha256"]}, "plan_sha256": plan_sha,
-           "config_sha256": config_sha, "pins": dict(PINS), "python_pin": bound["binding"]["python_pin"],
-           "submitted_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-           "task": {"name": name, "remote_dir": pl["remote_dir"], "state": "SUBMITTING"}, "results": {}}
-    batch._save(man, out_dir)
-    files = [m["local_inp"] for m in pl["models"]] + [s["local"] for s in pl["shared"]] + [str(ctl / PLAN_FILE), str(ctl / CONFIG_FILE)]
-    sub = xdev_tasks.task_submit(files, command, name)
-    batch._record_task(man, sub)
-    batch._save(man, out_dir)
-    if not sub.get("ok"):
-        if sub.get("state") == "REFUSED":
-            return fail(f"XDEV_MPLUS_REFUSED {json.dumps(sub, ensure_ascii=False)}", sub.get("rc") or 2)
-        return fail(f"XDEV_MPLUS_START_UNKNOWN {name} stage={sub.get('stage')} state={sub.get('state')} {sub.get('reason')};"
-                    f" observe with: xdev mplus --resume {out_dir} (never resubmits)", 7)
-    print(f"XDEV_MPLUS_NATIVE_SUBMITTED {name} models={len(pl['models'])} K={pl['max_parallel']}"
-          f" deadline_s={pl['deadline_seconds']} out={out_dir}", file=sys.stderr)
-    return follow(man, out_dir, max_seconds)
+    refused_rc = _native_precheck(out_dir, pl["models"])
+    if refused_rc is not None:
+        return refused_rc
+    with batch._batch_lock(out_dir) as locked:
+        if not locked:
+            return fail(f"XDEV_MPLUS_REFUSED {out_dir} is already in use by another batch operation", 3)
+        refused_rc = _native_precheck(out_dir, pl["models"])
+        if refused_rc is not None:
+            return refused_rc
+        name = pl["batch"]
+        ctl = out_dir / CONTROL_DIR
+        try:
+            batch._claim_new_output(out_dir, name, SCHEMA)
+            ctl.mkdir(parents=True)
+            (ctl / PLAN_FILE).write_bytes(raw_plan)
+            (ctl / CONFIG_FILE).write_bytes(raw_config)
+            man = {**pl, "binding": {"path": bound["path"], "sha256": bound["sha256"]}, "plan_sha256": plan_sha,
+                   "config_sha256": config_sha, "pins": dict(PINS), "python_pin": bound["binding"]["python_pin"],
+                   "submitted_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                   "task": {"name": name, "remote_dir": pl["remote_dir"], "state": "SUBMITTING"}, "results": {}}
+            batch._save(man, out_dir, initial=True)
+        except (FileExistsError, OSError, ValueError, RuntimeError) as exc:
+            return fail(f"XDEV_MPLUS_REFUSED cannot claim {out_dir}: {exc}", 3)
+        files = [m["local_inp"] for m in pl["models"]] + [s["local"] for s in pl["shared"]] + [str(ctl / PLAN_FILE), str(ctl / CONFIG_FILE)]
+        sub = xdev_tasks.task_submit(files, command, name)
+        batch._record_task(man, sub)
+        batch._save(man, out_dir)
+        if not sub.get("ok"):
+            if sub.get("state") == "REFUSED":
+                return fail(f"XDEV_MPLUS_REFUSED {json.dumps(sub, ensure_ascii=False)}", sub.get("rc") or 2)
+            return fail(f"XDEV_MPLUS_START_UNKNOWN {name} stage={sub.get('stage')} state={sub.get('state')} {sub.get('reason')};"
+                        f" observe with: xdev mplus --resume {out_dir} (never resubmits)", 7)
+        print(f"XDEV_MPLUS_NATIVE_SUBMITTED {name} models={len(pl['models'])} K={pl['max_parallel']}"
+              f" deadline_s={pl['deadline_seconds']} out={out_dir}", file=sys.stderr)
+        return follow(man, out_dir, max_seconds)
 
 
 def resume(man: dict, out_dir: Path, max_seconds: int) -> int:

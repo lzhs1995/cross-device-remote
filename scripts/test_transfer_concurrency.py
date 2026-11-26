@@ -256,6 +256,32 @@ class TransferTests(unittest.TestCase):
         self.assertIn("if (-not $true) { Emit @{ok=$false;reason='DEST_APPEARED'", captured[0])
         self.assertIn('LEGACY_PARTIAL_REQUIRES_ORIGINAL_RECOVERY', captured[0])
 
+    def test_non_dict_emitted_row_records_invalid_chunk_without_attribute_error(self):
+        for idx, literal in enumerate(('[]', '123', 'null', '"text"')):
+            with self.subTest(literal=literal):
+                dst = self.root / f'nondict{idx}'
+                job_id = 90 + idx
+                with patch.object(self.mod, 'run_ps', return_value=(0, f'XDEV_JSON {literal}\n', '', job_id)) as run:
+                    self.assertEqual(self.mod.pull('C:\\source', str(dst)), 5)
+                    self.assertEqual(self.mod.pull('C:\\source', str(dst)), 3)
+                    run.assert_called_once()
+                self.assertFalse(dst.exists())
+                self.assertTrue((self.root / f'.nondict{idx}.xdev-claim.json').exists())
+                parts = list(self.root.glob(f'nondict{idx}.xdev-part-*'))
+                self.assertEqual(len(parts), 1)
+                tx_id = parts[0].name.rsplit('.xdev-part-', 1)[1]
+                tx_root = self.state / 'transfers' / tx_id
+                ret = json.loads((tx_root / '0001-chunk' / 'RETURN.json').read_text(encoding='utf-8'))
+                out = json.loads((tx_root / 'OUTCOME.json').read_text(encoding='utf-8'))
+                self.assertEqual((ret['job_id'], ret['status']), (job_id, 'RETURNED'))
+                self.assertEqual((out['status'], out['job_id'], out['offset']), ('INVALID_CHUNK', job_id, 0))
+        dst_unknown = self.root / 'nondict_unknown'
+        with patch.object(self.mod, 'run_ps', return_value=(124, 'XDEV_JSON []\n', '', 99)) as run:
+            self.assertEqual(self.mod.pull('C:\\source', str(dst_unknown)), 124)
+            self.assertEqual(self.mod.pull('C:\\source', str(dst_unknown)), 3)
+            run.assert_called_once()
+        self.assertTrue((self.root / '.nondict_unknown.xdev-claim.json').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

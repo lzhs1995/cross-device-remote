@@ -795,6 +795,55 @@ class FanoutTests(unittest.TestCase):
             self.run_action(max_polls=0)
         self.assertEqual(self.calls, [])
 
+    def test_foreign_submit_claim_on_completed_member_blocks_refill_submission(self):
+        self.assertEqual(self.run_action(), 0)
+        self.poll_status = "complete"
+        self.assertEqual(self.run_action("fanout-poll"), 0)
+        self.assertEqual(self.statuses(), ["SUCCEEDED", "SUCCEEDED", "PENDING"])
+        calls_before = len(self.calls)
+        first_member = self.intent()["members"][0]
+        claim_path = self.state / "jobs" / first_member["job_id"] / "SUBMIT_INTENT.json"
+        claim_path.write_text(
+            json.dumps({
+                "request_id": "foreign-req",
+                "code_sha256": "0" * 64,
+                "submitted_code_sha256": "0" * 64,
+                "run_id": "foreign-run",
+                "member_id": first_member["member_id"],
+            }),
+            encoding="utf-8",
+        )
+        self.assertEqual(self.run_action("fanout-submit"), 124)
+        self.assertEqual(len(self.calls), calls_before)
+        self.assertEqual(self.statuses(), ["UNKNOWN", "SUCCEEDED", "PENDING"])
+        pending_member = self.intent()["members"][2]
+        self.assertFalse((self.state / "jobs" / pending_member["job_id"]).exists())
+        # Repeat refill remains fail-closed without additional events or transport calls.
+        events_before = len(fanout.member_events(self.directory, first_member))
+        self.assertEqual(self.run_action("fanout-submit"), 124)
+        self.assertEqual(len(self.calls), calls_before)
+        self.assertEqual(len(fanout.member_events(self.directory, first_member)), events_before)
+        with self.assertRaisesRegex(ValueError, "ownership|submit claim"):
+            self.run_action("fanout-merge")
+        self.assertFalse((self.directory / "MERGED.json").exists())
+
+    def test_foreign_http_submit_binding_on_completed_member_blocks_refill_submission(self):
+        self.assertEqual(self.run_action(), 0)
+        self.poll_status = "complete"
+        self.assertEqual(self.run_action("fanout-poll"), 0)
+        self.assertEqual(self.statuses(), ["SUCCEEDED", "SUCCEEDED", "PENDING"])
+        calls_before = len(self.calls)
+        first_member = self.intent()["members"][0]
+        req_intent_path = self.state / "requests" / first_member["request_id"] / "INTENT.json"
+        req_doc = client.read(req_intent_path)
+        req_doc["binding_sha256"] = "0" * 64
+        req_intent_path.write_text(json.dumps(req_doc), encoding="utf-8")
+        self.assertEqual(self.run_action("fanout-submit"), 124)
+        self.assertEqual(len(self.calls), calls_before)
+        self.assertEqual(self.statuses(), ["UNKNOWN", "SUCCEEDED", "PENDING"])
+        pending_member = self.intent()["members"][2]
+        self.assertFalse((self.state / "jobs" / pending_member["job_id"]).exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
