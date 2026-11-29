@@ -107,5 +107,187 @@ class ClientTests(unittest.TestCase):
         self.assertFalse((self.root / "RESPONSE.json").exists())
 
 
+class QueueReceiptTests(unittest.TestCase):
+    """Exercise transport boundaries using archived stderr, never a real queue."""
+
+    def setUp(self):
+        import xdev_core
+        self.core = xdev_core
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.request = self.root / "request"
+        self.request.mkdir()
+        self.remote = self.root / "remote"
+        (self.remote / "results").mkdir(parents=True)
+        self.state_patch = patch.object(self.core, "STATE", self.remote)
+        self.state_patch.start()
+        self.root_patch = patch.object(self.core.wbagent, "ROOT", self.remote)
+        self.root_patch.start()
+        (self.remote / "secret").write_text("offline-test-key", encoding="utf-8")
+
+    def tearDown(self):
+        self.root_patch.stop()
+        self.state_patch.stop()
+        self.tmp.cleanup()
+
+    def archived(self, text, stored_id=13765):
+        if text is not None:
+            (self.request / "queue.stderr").write_text(text, encoding="utf-8")
+        if stored_id is not None:
+            client.write_new(self.request / "QUEUE.json", {"job_id": stored_id})
+
+    def remote_result(self, queue_id=13765):
+        row = {"status": "HTTP_RESPONSE", "response": {"success": True, "status": "submitted"}}
+        output = "XDEV_JSON " + json.dumps(row) + "\n"
+        record = {"id": queue_id, "rc": 0, "out": base64.b64encode(output.encode()).decode(), "err": ""}
+        record["mac"] = self.core.wbagent.sign("res", queue_id, record["rc"], record["out"], record["err"])
+        client.write_new(self.remote / "results" / f"{queue_id}.json", record)
+        return row
+
+    def assert_rejected_without_replay(self):
+        with patch.object(self.core, "run_ps", side_effect=AssertionError("must not resubmit")) as submit:
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                client.reconcile(self.request)
+            submit.assert_not_called()
+        self.assertFalse((self.request / "late-result").exists())
+
+    def test_reconcile_rejects_old_polluted_id_despite_available_result(self):
+        self.archived("local diagnostic XDEV_QUEUED id=17\nXDEV_QUEUED id=13765\n", 17)
+        self.remote_result(17)
+        before = (self.request / "QUEUE.json").read_bytes()
+        self.assert_rejected_without_replay()
+        self.assertEqual((self.request / "QUEUE.json").read_bytes(), before)
+
+    def test_reconcile_rejects_missing_log_or_unconfirmed_log(self):
+        for text in [None, "", "XDEV_QUEUED id=13765", "XDEV_QUEUED id=13765_partial\n",
+                     "diagnostic XDEV_QUEUED id=13765\n", "XDEV_QUEUED id=13765\nXDEV_QUEUED id=17\n"]:
+            with self.subTest(text=text):
+                for name in ("queue.stderr", "QUEUE.json"):
+                    (self.request / name).unlink(missing_ok=True)
+                self.archived(text)
+                self.assert_rejected_without_replay()
+
+    def test_legacy_complete_receipt_and_duplicate_same_id_reconcile(self):
+        self.archived("diagnostic id=17\nXDEV_QUEUED id=13765\r\nXDEV_QUEUED id=13765\n")
+        expected = self.remote_result()
+        with patch.object(self.core, "run_ps", side_effect=AssertionError("must not resubmit")):
+            result = client.reconcile(self.request)
+            cached = client.reconcile(self.request)
+        self.assertEqual(result["queue_id"], 13765)
+        self.assertEqual(result["rows"], [expected])
+        self.assertEqual(cached, result)
+
+    def test_complete_log_recovers_interrupted_queue_json_write(self):
+        self.archived("XDEV_QUEUED id=13765\n", None)
+        expected = self.remote_result()
+        with patch.object(self.core, "run_ps", side_effect=AssertionError("must not resubmit")):
+            result = client.reconcile(self.request)
+        self.assertEqual(result["queue_id"], 13765)
+        self.assertEqual(result["rows"], [expected])
+
+    def test_unknown_result_stays_on_original_id_without_replay(self):
+        self.archived("XDEV_QUEUED id=13765\n")
+        before = (self.request / "queue.stderr").read_bytes()
+        with patch.object(self.core, "run_ps", side_effect=AssertionError("must not resubmit")) as submit:
+            for _ in range(2):
+                result = client.reconcile(self.request)
+                self.assertEqual(result["returncode"], 124)
+                self.assertEqual(result["queue_id"], 13765)
+                self.assertEqual(result["rows"], [])
+            submit.assert_not_called()
+        self.assertEqual((self.request / "queue.stderr").read_bytes(), before)
+        self.assertFalse((self.request / "late-result").exists())
+
+    def test_unsigned_terminal_remains_unknown(self):
+        self.archived("XDEV_QUEUED id=13765\n")
+        self.remote_result()
+        path = self.remote / "results" / "13765.json"
+        record = client.read(path)
+        record["mac"] = "invalid"
+        path.write_text(json.dumps(record), encoding="utf-8")
+        with patch.object(self.core, "run_ps", side_effect=AssertionError("must not resubmit")):
+            result = client.reconcile(self.request)
+        self.assertEqual(result["returncode"], 124)
+        self.assertEqual(result["rows"], [])
+        self.assertFalse((self.request / "late-result").exists())
+
+    def test_unverified_cached_response_cannot_supply_terminal(self):
+        self.archived("XDEV_QUEUED id=13765\n")
+        client.write_new(self.request / "RESPONSE.json", {"status": "HTTP_RESPONSE", "response": {"success": True}})
+        with patch.object(self.core, "run_ps", side_effect=AssertionError("must not resubmit")):
+            result = client.reconcile(self.request)
+        self.assertEqual(result["returncode"], 124)
+        self.assertEqual(result["rows"], [])
+
+    def test_cached_late_transport_queue_id_mismatch_is_rejected(self):
+        self.archived("XDEV_QUEUED id=13765\n")
+        self.remote_result()
+        client.reconcile(self.request)
+        path = self.request / "late-result" / "TRANSPORT.json"
+        record = client.read(path)
+        record["queue_id"] = 17
+        path.write_text(json.dumps(record), encoding="utf-8")
+        with patch.object(self.core, "run_ps", side_effect=AssertionError("must not resubmit")):
+            with self.assertRaises(ValueError):
+                client.reconcile(self.request)
+
+    def test_cached_late_payload_must_match_signed_original(self):
+        self.archived("XDEV_QUEUED id=13765\n")
+        self.remote_result()
+        client.reconcile(self.request)
+        path = self.request / "late-result" / "TRANSPORT.json"
+        record = client.read(path)
+        record["stdout"] = 'XDEV_JSON {"status":"FORGED"}\n'
+        record["rows"] = [{"status": "FORGED"}]
+        path.write_text(json.dumps(record), encoding="utf-8")
+        with patch.object(self.core, "run_ps", side_effect=AssertionError("must not resubmit")):
+            with self.assertRaises(ValueError):
+                client.reconcile(self.request)
+
+    def test_invoke_callback_persists_original_id_before_wait(self):
+        def transport(*args, on_queued=None, **kwargs):
+            self.assertIsNotNone(on_queued)
+            on_queued(13765)
+            self.assertEqual(client.read(self.request / "QUEUE.json")["job_id"], 13765)
+            return 124, "", "", 13765
+        with patch.object(self.core, "run_ps", side_effect=transport) as submit:
+            result = client.invoke(self.request, "# synthetic", 1, 1)
+        self.assertEqual(submit.call_count, 1)
+        self.assertEqual(result["queue_id"], 13765)
+
+    def test_invoke_rejects_returned_id_disagreement(self):
+        def transport(*args, on_queued=None, **kwargs):
+            on_queued(13765)
+            return 124, "", "", 17
+        with patch.object(self.core, "run_ps", side_effect=transport) as submit:
+            with self.assertRaises(ValueError):
+                client.invoke(self.request, "# synthetic", 1, 1)
+        self.assertEqual(submit.call_count, 1)
+        self.assertEqual(client.read(self.request / "QUEUE.json")["job_id"], 13765)
+        self.assertFalse((self.request / "RESPONSE.json").exists())
+
+    def test_invoke_without_callback_cannot_claim_stderr_or_returned_number(self):
+        def transport(*args, on_queued=None, **kwargs):
+            return 124, "", "XDEV_QUEUED id=13765\n", 13765
+        with patch.object(self.core, "run_ps", side_effect=transport) as submit:
+            with self.assertRaises(ValueError):
+                client.invoke(self.request, "# synthetic", 1, 1)
+        self.assertEqual(submit.call_count, 1)
+        self.assertFalse((self.request / "QUEUE.json").exists())
+
+    def test_interrupted_callback_submission_reconciles_without_second_run(self):
+        def transport(*args, on_queued=None, **kwargs):
+            on_queued(13765)
+            raise TimeoutError("interrupted after enqueue")
+        with patch.object(self.core, "run_ps", side_effect=transport) as submit:
+            with self.assertRaises(TimeoutError):
+                client.invoke(self.request, "# synthetic", 1, 1)
+            for _ in range(2):
+                result = client.reconcile(self.request)
+                self.assertEqual(result["returncode"], 124)
+                self.assertEqual(result["queue_id"], 13765)
+            self.assertEqual(submit.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

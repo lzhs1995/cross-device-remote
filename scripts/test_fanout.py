@@ -24,6 +24,12 @@ class FanoutTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.fake_core = SimpleNamespace(STATE=self.root / "offline-queue")
+        def read_validated_fixture(queue_id):
+            path = self.fake_core.STATE / "results" / f"{queue_id}.json"
+            if not path.exists():
+                return None
+            return {**client.read(path), "id": queue_id}
+        self.fake_core.wbagent = SimpleNamespace(read_result=read_validated_fixture)
         core_patch = patch.dict(sys.modules, {"xdev_core": self.fake_core})
         core_patch.start()
         self.addCleanup(core_patch.stop)
@@ -249,6 +255,7 @@ class FanoutTests(unittest.TestCase):
 
         def pending(directory, script, http_timeout, wait):
             saved.append(client.read(directory / "INTENT.json"))
+            (directory / "queue.stderr").write_text("XDEV_QUEUED id=300\n", encoding="utf-8")
             client.write_new(directory / "QUEUE.json", {"job_id": 300})
             return {"returncode": 124, "rows": [], "queue_id": 300}
 
@@ -371,22 +378,23 @@ class FanoutTests(unittest.TestCase):
         self.assertEqual(result, [0])
         self.assertEqual(len(self.calls), 2)
 
-    def test_process_global_stderr_redirect_cannot_mix_queue_ids_across_runs(self):
-        entered, release = threading.Event(), threading.Event()
-        active, peak, failures, results = [0], [0], [], []
+    def test_independent_invocations_overlap_wait_without_mixing_queue_receipts(self):
+        barrier = threading.Barrier(2, timeout=10)
+        failures, results = [], []
         paths = [self.root / "journal-a", self.root / "journal-b"]
         for path in paths:
             path.mkdir()
+        original_stderr = sys.stderr
 
-        def run_ps(script, timeout, wait):
-            active[0] += 1
-            peak[0] = max(peak[0], active[0])
-            entered.set()
-            if not release.wait(5):
-                raise TimeoutError("offline queue synchronization")
-            sys.stderr.write(f"XDEV_QUEUED id={script}\n")
-            active[0] -= 1
-            return 0, 'XDEV_JSON {"status":"offline"}', "", int(script)
+        def run_ps(script, timeout, wait, *, on_queued=None):
+            queue_id = int(script)
+            self.assertIs(sys.stderr, original_stderr)
+            on_queued(queue_id)
+            self.assertEqual(client.read(paths[queue_id - 100] / "QUEUE.json")["job_id"], queue_id)
+            # Both calls must reach their wait phase before either returns.
+            barrier.wait()
+            self.assertIs(sys.stderr, original_stderr)
+            return 0, 'XDEV_JSON {"status":"offline"}', "", queue_id
 
         def invoke(index):
             try:
@@ -396,18 +404,16 @@ class FanoutTests(unittest.TestCase):
 
         with patch.dict(sys.modules, {"xdev_core": SimpleNamespace(run_ps=run_ps)}):
             threads = [threading.Thread(target=invoke, args=(index,)) for index in range(2)]
-            threads[0].start()
-            self.assertTrue(entered.wait(5))
-            threads[1].start()
-            release.set()
             for thread in threads:
-                thread.join(5)
+                thread.start()
+            for thread in threads:
+                thread.join(15)
                 self.assertFalse(thread.is_alive())
         self.assertEqual(failures, [])
-        self.assertEqual(len(results), 2)
-        self.assertEqual(peak[0], 1)
+        self.assertEqual(sorted(result["queue_id"] for result in results), [100, 101])
         for index, path in enumerate(paths):
             self.assertEqual(client.read(path / "QUEUE.json")["job_id"], 100 + index)
+            self.assertEqual((path / "queue.stderr").read_text(), f"XDEV_QUEUED id={100 + index}\n")
 
     def test_original_member_set_and_admission_bytes_are_validated_again(self):
         self.run_action()
@@ -506,6 +512,7 @@ class FanoutTests(unittest.TestCase):
         self.run_action()
 
         def pending(directory, script, http_timeout, wait):
+            (directory / "queue.stderr").write_text("XDEV_QUEUED id=400\n", encoding="utf-8")
             client.write_new(directory / "QUEUE.json", {"job_id": 400})
             return {"returncode": 124, "queue_id": 400, "rows": []}
 
@@ -525,6 +532,7 @@ class FanoutTests(unittest.TestCase):
         original_id = "fo-poll-original"
 
         def pending(directory, script, http_timeout, wait):
+            (directory / "queue.stderr").write_text("XDEV_QUEUED id=401\n", encoding="utf-8")
             client.write_new(directory / "QUEUE.json", {"job_id": 401})
             return {"returncode": 124, "queue_id": 401, "rows": []}
 
@@ -631,6 +639,7 @@ class FanoutTests(unittest.TestCase):
         request_id = "fo-poll-late-hash"
 
         def pending(directory, script, http_timeout, wait):
+            (directory / "queue.stderr").write_text("XDEV_QUEUED id=402\n", encoding="utf-8")
             client.write_new(directory / "QUEUE.json", {"job_id": 402})
             return {"returncode": 124, "queue_id": 402, "rows": []}
 
@@ -657,6 +666,7 @@ class FanoutTests(unittest.TestCase):
 
         def pending(directory, script, http_timeout, wait):
             saved.append(client.read(directory / "INTENT.json"))
+            (directory / "queue.stderr").write_text("XDEV_QUEUED id=403\n", encoding="utf-8")
             client.write_new(directory / "QUEUE.json", {"job_id": 403})
             return {"returncode": 124, "queue_id": 403, "rows": []}
 

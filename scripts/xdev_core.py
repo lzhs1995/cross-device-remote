@@ -48,10 +48,12 @@ function Emit($o) {{ 'XDEV_JSON ' + ($o | ConvertTo-Json -Compress -Depth 6) }}
 """
 
 
-def run_ps(script: str, timeout: int = 300, wait: int | None = None, quiet: bool = False):
+def run_ps(script: str, timeout: int = 300, wait: int | None = None, quiet: bool = False, *, on_queued=None):
     """入队一段 PowerShell，等回执。返回 (rc, stdout, stderr, job_id)；等不到时 rc=124。"""
     b64 = base64.b64encode((PREAMBLE + script).encode("utf-8")).decode()
     i = wbagent.enqueue(b64, timeout)
+    if on_queued is not None:
+        on_queued(i)
     res = STATE / "results" / f"{i}.json"
     if not quiet:
         # 先记录原队列ID；观察中断后仍可核原次，不能另行入队。

@@ -1,7 +1,6 @@
 """经现有 xdev 队列连接 Windows ClaudeR；科学代码仍由 RStudio 执行。"""
 
 import base64
-import contextlib
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -9,11 +8,7 @@ from pathlib import Path
 import re
 import sys
 import time
-import threading
 import uuid
-
-
-_INVOKE_LOCK = threading.Lock()
 
 
 def add_parser(sub):
@@ -191,30 +186,25 @@ Send-ClaudeReceipt $ReplyFile
         "PAYLOAD_VALUE", ps(encoded)).replace("DIGEST_VALUE", ps(digest)).replace("TIMEOUT_VALUE", str(http_timeout))
 
 
-class QueueJournal:
-    """在 run_ps 打印原队列 ID 时即落盘；中断后不重新入队。"""
+_QUEUE_MARKER = re.compile(rb"XDEV_QUEUED id=([1-9][0-9]*)\r?\n")
 
-    def __init__(self, directory):
-        self.directory = directory
-        self.stream = (directory / "queue.stderr").open("x", encoding="utf-8")
-        self.buffer = ""
 
-    def write(self, value):
-        self.stream.write(value)
-        self.stream.flush()
-        sys.__stderr__.write(value)
-        sys.__stderr__.flush()
-        self.buffer += value
-        found = re.search(r"XDEV_QUEUED id=(\d+)", self.buffer)
-        if found and not (self.directory / "QUEUE.json").exists():
-            write_new(self.directory / "QUEUE.json", {"job_id": int(found[1])})
-        return len(value)
+def original_queue_id(directory):
+    with (directory / "queue.stderr").open("rb") as stream:
+        ids = {int(match[1]) for line in stream if (match := _QUEUE_MARKER.fullmatch(line))}
+    if len(ids) != 1:
+        raise ValueError("expected one original xdev queue ID in queue.stderr")
+    job_id = ids.pop()
+    saved = directory / "QUEUE.json"
+    if saved.exists():
+        recorded = read(saved)["job_id"]
+        if type(recorded) is not int or recorded != job_id:
+            raise ValueError("original queue receipt disagrees with queue.stderr")
+    return job_id
 
-    def flush(self):
-        self.stream.flush()
 
-    def close(self):
-        self.stream.close()
+def response_rows(stdout):
+    return [json.loads(line[10:]) for line in stdout.split("\n") if line.startswith("XDEV_JSON ")]
 
 
 def save_response(directory, rc, stdout, stderr, queue_id, elapsed):
@@ -222,7 +212,7 @@ def save_response(directory, rc, stdout, stderr, queue_id, elapsed):
     write_new(directory / "RAW_TRANSPORT.json", {
         "returncode": rc, "stdout": stdout, "stderr": stderr, "queue_id": queue_id,
         "elapsed_seconds": elapsed, "at_utc": datetime.now(timezone.utc).isoformat()})
-    rows = [json.loads(line[10:]) for line in stdout.split("\n") if line.startswith("XDEV_JSON ")]
+    rows = response_rows(stdout)
     result = {"returncode": rc, "stdout": stdout, "stderr": stderr, "queue_id": queue_id,
               "elapsed_seconds": elapsed, "at_utc": datetime.now(timezone.utc).isoformat(), "rows": rows}
     write_new(directory / "TRANSPORT.json", result)
@@ -233,42 +223,55 @@ def save_response(directory, rc, stdout, stderr, queue_id, elapsed):
 
 def invoke(directory, script, http_timeout, wait):
     import xdev_core as core
-    # redirect_stderr 是进程全局状态；多个 run 不能交叉认领彼此的队列 ID。
-    with _INVOKE_LOCK:
+    with (directory / "queue.stderr").open("x", encoding="utf-8") as journal:
         (directory / "request.ps1").write_text(script, encoding="utf-8")
-        journal = QueueJournal(directory)
+
+        def record_queue_id(job_id):
+            if type(job_id) is not int or job_id <= 0:
+                raise ValueError("expected a positive xdev queue ID")
+            journal.write(f"XDEV_QUEUED id={job_id}\n")
+            journal.flush()
+            write_new(directory / "QUEUE.json", {"job_id": job_id})
+
         began = time.monotonic()
-        try:
-            with contextlib.redirect_stderr(journal):
-                rc, out, err, queue_id = core.run_ps(script, timeout=http_timeout + 20, wait=wait)
-        finally:
-            journal.close()
+        rc, out, err, queue_id = core.run_ps(script, timeout=http_timeout + 20,
+                                             wait=wait, on_queued=record_queue_id)
+        if original_queue_id(directory) != queue_id:
+            raise ValueError("returned xdev queue ID disagrees with original receipt")
     return save_response(directory, rc, out, err, queue_id, time.monotonic() - began)
 
 
 def reconcile(directory):
     """只读取原队列回执；不会把原 HTTP 请求再次入队。"""
     import xdev_core as core
-    response = directory / "RESPONSE.json"
-    if response.exists():
-        return {"returncode": 0, "rows": [read(response)]}
-    q = read(directory / "QUEUE.json")["job_id"]
-    try:
-        result = read(core.STATE / "results" / f"{q}.json")
-    except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
+    q = original_queue_id(directory)
+    result = core.wbagent.read_result(q)
+    if result is None:
         return {"returncode": 124, "queue_id": q, "rows": []}
-    # 原 WAITING 回执保持；迟到结果另存，不覆盖未知状态。
+    output = base64.b64decode(result["out"]).decode("utf-8", "replace").replace("\r\n", "\n")
+    error = base64.b64decode(result["err"]).decode("utf-8", "replace").replace("\r\n", "\n")
+    rc = int(result["rc"])
     late = directory / "late-result"
-    if late.exists():
-        return read(late / "TRANSPORT.json")
+    cached = directory if (directory / "RESPONSE.json").exists() else late
+    if cached.exists():
+        expected = {"queue_id": q, "returncode": rc, "stdout": output, "stderr": error}
+        original = read(cached / "RAW_TRANSPORT.json")
+        transport = read(cached / "TRANSPORT.json")
+        if any(original.get(k) != v or transport.get(k) != v for k, v in expected.items()):
+            raise ValueError("cached transport disagrees with original xdev result")
+        rows = response_rows(output)
+        if transport["rows"] != rows:
+            raise ValueError("cached rows disagree with original xdev result")
+        response = cached / "RESPONSE.json"
+        if response.exists() and (len(rows) != 1 or read(response) != rows[0]):
+            raise ValueError("cached response disagrees with original xdev result")
+        return transport
     late.mkdir()
-    output = base64.b64decode(result["out"]).decode("utf-8").replace("\r\n", "\n")
-    error = base64.b64decode(result["err"]).decode("utf-8").replace("\r\n", "\n")
-    return save_response(late, int(result["rc"]), output, error, q, 0.0)
+    return save_response(late, rc, output, error, q, 0.0)
 
 
 def report(state, action, result, job_id=None):
-    if len(result.get("rows", [])) == 1:
+    if result["returncode"] == 0 and len(result.get("rows", [])) == 1:
         row = result["rows"][0]
         response = row.get("response", {})
         if action in ("poll", "result") and job_id and response.get("status") == "complete":
