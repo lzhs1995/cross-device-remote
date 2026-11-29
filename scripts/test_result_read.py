@@ -27,7 +27,7 @@ class ReaderTests(unittest.TestCase):
         wire = "diagnostic\nXDEV_JSON " + json.dumps(value, ensure_ascii=False) + "\r\n"
         self.assertEqual(environment["emitted"](wire), [value])
 
-    def invoke(self, initial, updates, wait=2):
+    def invoke(self, initial, updates, wait=2, observe_enqueue=False):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "results").mkdir()
@@ -56,17 +56,27 @@ class ReaderTests(unittest.TestCase):
                     if value is not None:
                         path.write_bytes(value)
 
+            events = []
+
+            def read_result(job_id):
+                events.append(("read", job_id))
+                return reader.read_result(job_id)
+
             environment = {"STATE": root, "PREAMBLE": "SYNTHETIC\n", "base64": base64,
                            "json": json, "sys": sys,
                            "time": types.SimpleNamespace(time=lambda: state["clock"],
                                                          monotonic=lambda: state["clock"], sleep=sleep),
-                           "wbagent": types.SimpleNamespace(enqueue=enqueue, read_result=reader.read_result)}
+                           "wbagent": types.SimpleNamespace(enqueue=enqueue, read_result=read_result)}
             tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
             function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "run_ps")
             exec(compile(ast.Module(body=[function], type_ignores=[]), str(SOURCE), "exec"), environment)
             capture = io.StringIO()
             with contextlib.redirect_stderr(capture):
-                result = environment["run_ps"]("SYNTHETIC", timeout=1, wait=wait)
+                kwargs = {}
+                if observe_enqueue:
+                    kwargs["on_queued"] = lambda job_id: events.append(("queued", job_id))
+                result = environment["run_ps"]("SYNTHETIC", timeout=1, wait=wait, **kwargs)
+            state["events"] = events
             return result, state, capture.getvalue(), path.read_bytes() if path.exists() else None
 
     @staticmethod
@@ -129,6 +139,11 @@ class ReaderTests(unittest.TestCase):
     def test_original_id_is_observable_before_result(self):
         _, _, log, _ = self.invoke(b"", [self.valid()])
         self.assertIn("XDEV_QUEUED id=42", log)
+
+    def test_request_callback_runs_once_before_first_result_read(self):
+        _, state, _, _ = self.invoke(b"", [self.valid()], observe_enqueue=True)
+        self.assertEqual(state["events"], [("queued", 42), ("read", 42), ("read", 42)])
+        self.assertEqual(state["enqueues"], 1)
 
 
 if __name__ == "__main__":

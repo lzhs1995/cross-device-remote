@@ -100,7 +100,7 @@ class ControlTests(unittest.TestCase):
         # finish before a slow second launch. A serial worker cannot reach both markers.
         for key, marker in zip(("a", "b"), ready):
             body = ("from pathlib import Path\nimport json,time\n"
-                    "start = time.monotonic_ns()\n"
+                    "start = time.perf_counter_ns()\n"
                     "release = Path(" + repr(str(release)) + ")\n"
                     "deadline = time.monotonic() + 60\n"
                     "Path(" + repr(str(marker)) + ").write_text('ready')\n"
@@ -108,7 +108,7 @@ class ControlTests(unittest.TestCase):
                     "    if time.monotonic() >= deadline:\n"
                     "        raise SystemExit('OVERLAP_FIXTURE_RELEASE_TIMEOUT')\n"
                     "    time.sleep(0.02)\n"
-                    "print(json.dumps({'start':start,'end':time.monotonic_ns()}))\n")
+                    "print(json.dumps({'start':start,'end':time.perf_counter_ns()}))\n")
             self.client.call("submit", spec(key, resources=["sandbox:" + key], code=body, timeout=75))
         try:
             self.start_worker()
