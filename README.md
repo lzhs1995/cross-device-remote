@@ -67,6 +67,8 @@ Keep the returned request ID. If the wait expires, use `xdev result ID`; do not 
 
 When RStudio/ClaudeR is required, use the [full RStudio recipe](recipes/windows-rstudio-clauder.en.md). Do not substitute a successful Rscript or direct Mplus run. The same approved scientific script belongs in both the local-Windows and Mac-remote workflow.
 
+Watch the [30-second overview](https://youtu.be/6u7ZBgJi7BA) or follow the [2-minute walkthrough](https://youtu.be/6mEuAU9DO8Y). The Mac submits an R job to Windows RStudio and retrieves the result: two group means calculated from eight synthetic readings.
+
 `wait`, `rscript` and `mplus --max` bound the Mac wait, not the Windows model runtime. A scientific worker must enforce its own finite engine budget. `run --timeout` has different semantics and can terminate its command process tree.
 
 ## Architecture
