@@ -6,7 +6,10 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -247,6 +250,218 @@ class QueueReceiptTests(unittest.TestCase):
         with patch.object(self.core, "run_ps", side_effect=AssertionError("must not resubmit")):
             with self.assertRaises(ValueError):
                 client.reconcile(self.request)
+
+    def test_empty_late_directory_recovers_original_signed_result(self):
+        self.archived("XDEV_QUEUED id=13765\n")
+        expected = self.remote_result()
+        (self.request / "late-result").mkdir()
+        with patch.object(self.core, "run_ps", side_effect=AssertionError("must not resubmit")):
+            result = client.reconcile(self.request)
+        self.assertEqual(result["rows"], [expected])
+        self.assertEqual(client.read(self.request / "late-result" / "RESPONSE.json"), expected)
+
+    def test_interruptions_after_each_published_part_resume_without_changing_prior_bytes(self):
+        self.archived("XDEV_QUEUED id=13765\n")
+        expected = self.remote_result()
+        late = self.request / "late-result"
+        publish = client.publish_cache_record
+        for count in (1, 2, 3):
+            with self.subTest(after_part=count):
+                if late.exists():
+                    for path in late.iterdir():
+                        path.unlink()
+                    late.rmdir()
+                calls = []
+                def interrupted(path, value):
+                    publish(path, value)
+                    calls.append(path.name)
+                    if len(calls) == count:
+                        raise KeyboardInterrupt("synthetic publication interruption")
+                with patch.object(client, "publish_cache_record", side_effect=interrupted):
+                    with self.assertRaises(KeyboardInterrupt):
+                        client.reconcile(self.request)
+                before = {p.name: p.read_bytes() for p in late.iterdir()}
+                result = client.reconcile(self.request)
+                self.assertEqual(result["rows"], [expected])
+                self.assertEqual(before, {name: (late / name).read_bytes() for name in before})
+                self.assertEqual(result, client.reconcile(self.request))
+
+    def test_interrupted_temp_publication_exposes_no_partial_cache_record(self):
+        self.archived("XDEV_QUEUED id=13765\n")
+        expected = self.remote_result()
+        with patch.object(client.os, "link", side_effect=KeyboardInterrupt("before atomic publication")):
+            with self.assertRaises(KeyboardInterrupt):
+                client.reconcile(self.request)
+        self.assertEqual(list((self.request / "late-result").iterdir()), [])
+        self.assertEqual(client.reconcile(self.request)["rows"], [expected])
+
+    def test_malformed_signed_application_response_still_preserves_raw_bytes(self):
+        self.archived("XDEV_QUEUED id=13765\n")
+        self.remote_result()
+        path = self.remote / "results" / "13765.json"
+        record = client.read(path)
+        record["out"] = base64.b64encode(b'XDEV_JSON {"incomplete":\n').decode()
+        record["mac"] = self.core.wbagent.sign("res", 13765, record["rc"], record["out"], record["err"])
+        path.write_text(json.dumps(record), encoding="utf-8")
+        with self.assertRaises(json.JSONDecodeError):
+            client.reconcile(self.request)
+        raw = self.request / "late-result" / "RAW_TRANSPORT.json"
+        self.assertEqual(client.read(raw)["stdout"], 'XDEV_JSON {"incomplete":\n')
+        before = raw.read_bytes()
+        with self.assertRaises(json.JSONDecodeError):
+            client.reconcile(self.request)
+        self.assertEqual(raw.read_bytes(), before)
+
+    def test_two_terminal_observers_publish_same_terminal_without_collision(self):
+        terminal = self.root / "jobs" / "job1" / "TERMINAL.json"
+        terminal.parent.mkdir(parents=True)
+        result = {"returncode": 0, "rows": [{"status": "HTTP_RESPONSE",
+                  "response": {"success": True, "status": "complete"}}]}
+        barrier = threading.Barrier(2, timeout=5)
+        original = client.os.link
+        failures, results = [], []
+        def link(source, destination):
+            if Path(destination) == terminal:
+                barrier.wait()
+            return original(source, destination)
+        def observe():
+            try:
+                results.append(client.report(self.root, "result", result, "job1"))
+            except BaseException as exc:
+                failures.append(exc)
+        with patch.object(client.os, "link", side_effect=link):
+            threads = [threading.Thread(target=observe) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(8)
+                self.assertFalse(thread.is_alive())
+        self.assertEqual(failures, []); self.assertEqual(results, [0, 0])
+        self.assertEqual(client.read(terminal), result["rows"][0])
+
+    def test_partial_cache_mismatch_or_corruption_is_preserved_without_filling(self):
+        self.archived("XDEV_QUEUED id=13765\n")
+        self.remote_result()
+        late = self.request / "late-result"
+        late.mkdir()
+        invalid = [b'{"queue_id":17}', b'{"incomplete":',
+                   json.dumps({"queue_id": 13765, "returncode": 0, "stdout": "foreign", "stderr": ""}).encode()]
+        for name in ("RAW_TRANSPORT.json", "TRANSPORT.json", "RESPONSE.json"):
+            for raw in invalid:
+                with self.subTest(name=name, raw=raw):
+                    path = late / name
+                    path.write_bytes(raw)
+                    with self.assertRaises(ValueError):
+                        client.reconcile(self.request)
+                    self.assertEqual({p.name: p.read_bytes() for p in late.iterdir()}, {name: raw})
+                    path.unlink()
+
+    def test_two_observers_wait_for_complete_cache_and_return_identical_result(self):
+        self.archived("XDEV_QUEUED id=13765\n")
+        self.remote_result()
+        entered, release, second_started = threading.Event(), threading.Event(), threading.Event()
+        publish = client.publish_cache_record
+        results, failures, published = [], [], []
+        def delayed(path, value):
+            published.append(path.name)
+            if len(published) == 1:
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("synthetic observer synchronization")
+            publish(path, value)
+        def observe(second=False):
+            try:
+                if second:
+                    second_started.set()
+                results.append(client.reconcile(self.request))
+            except BaseException as exc:
+                failures.append(exc)
+        with patch.object(client, "publish_cache_record", side_effect=delayed):
+            first = threading.Thread(target=observe)
+            second = threading.Thread(target=observe, args=(True,))
+            first.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                second.start()
+                self.assertTrue(second_started.wait(5))
+            finally:
+                release.set()
+                first.join(5)
+                if second.ident is not None:
+                    second.join(5)
+        self.assertFalse(first.is_alive()); self.assertFalse(second.is_alive())
+        self.assertEqual(failures, [])
+        self.assertEqual(len(results), 2); self.assertEqual(results[0], results[1])
+        self.assertEqual(published, ["RAW_TRANSPORT.json", "TRANSPORT.json", "RESPONSE.json"])
+
+    def test_original_partial_success_completes_without_creating_second_archive(self):
+        self.archived("XDEV_QUEUED id=13765\n")
+        expected = self.remote_result()
+        record = self.core.wbagent.read_result(13765)
+        raw = {"queue_id": 13765, "returncode": 0, "stdout": base64.b64decode(record["out"]).decode(),
+               "stderr": "", "elapsed_seconds": 1.5, "at_utc": "original"}
+        client.write_new(self.request / "RAW_TRANSPORT.json", raw)
+        before = (self.request / "RAW_TRANSPORT.json").read_bytes()
+        result = client.reconcile(self.request)
+        self.assertEqual(result["rows"], [expected])
+        self.assertEqual(before, (self.request / "RAW_TRANSPORT.json").read_bytes())
+        self.assertFalse((self.request / "late-result").exists())
+
+    def test_two_existing_response_archives_are_refused_without_changes(self):
+        self.archived("XDEV_QUEUED id=13765\n")
+        expected = self.remote_result()
+        client.reconcile(self.request)
+        client.write_new(self.request / "RESPONSE.json", expected)
+        before = {str(p): p.read_bytes() for p in self.request.rglob("*.json")}
+        with self.assertRaisesRegex(ValueError, "ambiguous original response"):
+            client.reconcile(self.request)
+        self.assertEqual(before, {str(p): p.read_bytes() for p in self.request.rglob("*.json")})
+
+    def test_wait_receipt_preserved_and_invoke_result_uses_observers_archive(self):
+        self.archived("XDEV_QUEUED id=13765\n")
+        client.save_response(self.request, 124, "", "", 13765, 5.0)
+        before = {p.name: p.read_bytes() for p in self.request.glob("*.json")}
+        self.remote_result()
+        result = client.reconcile(self.request)
+        repeated = client.save_response(self.request, result["returncode"], result["stdout"],
+                                        result["stderr"], result["queue_id"], 9.0)
+        self.assertEqual(repeated, result)
+        self.assertEqual(before, {name: (self.request / name).read_bytes() for name in before})
+        self.assertFalse((self.request / "RESPONSE.json").exists())
+
+    def test_cli_two_processes_read_same_recovered_result_without_resubmission(self):
+        self.archived("XDEV_QUEUED id=13765\n")
+        self.remote_result()
+        state = self.root / "state"
+        requests = state / "requests"
+        requests.mkdir(parents=True)
+        self.request.rename(requests / "r1")
+        self.request = requests / "r1"
+        jobs = state / "jobs" / "job1"
+        jobs.mkdir(parents=True)
+        client.write_new(self.request / "INTENT.json", {"job_id": "job1"})
+        result_path = self.remote / "results" / "13765.json"
+        record = client.read(result_path)
+        row = {"status": "HTTP_RESPONSE", "response": {"success": True, "status": "complete"}}
+        record["out"] = base64.b64encode(("XDEV_JSON " + json.dumps(row) + "\n").encode()).decode()
+        record["mac"] = self.core.wbagent.sign("res", 13765, record["rc"], record["out"], record["err"])
+        result_path.write_text(json.dumps(record), encoding="utf-8")
+        (self.request / "late-result").mkdir()
+        env = {**os.environ, "XDEV_CONFIG": str(self.root / "config.json"), "PYTHONDONTWRITEBYTECODE": "1"}
+        argv = [sys.executable, "-B", str(Path(client.__file__).with_name("xdev.py")),
+                "rstudio", "result", "--state", str(state), "--request-id", "r1"]
+        processes = [subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) for _ in range(2)]
+        try:
+            for process in processes:
+                stdout, stderr = process.communicate(timeout=15)
+                self.assertEqual(process.returncode, 0, stderr.decode())
+                self.assertIn(b"XDEV_RSTUDIO complete", stdout)
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.kill(); process.wait()
+        self.assertFalse((self.remote / "queue").exists())
+        self.assertEqual(client.read(jobs / "TERMINAL.json"), row)
 
     def test_invoke_callback_persists_original_id_before_wait(self):
         def transport(*args, on_queued=None, **kwargs):

@@ -1,12 +1,15 @@
 """经现有 xdev 队列连接 Windows ClaudeR；科学代码仍由 RStudio 执行。"""
 
 import base64
+import contextlib
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import time
 import uuid
 
@@ -207,18 +210,154 @@ def response_rows(stdout):
     return [json.loads(line[10:]) for line in stdout.split("\n") if line.startswith("XDEV_JSON ")]
 
 
-def save_response(directory, rc, stdout, stderr, queue_id, elapsed):
-    # 即使外层 JSON 有误也先保全原回执；Unicode 分隔符不能按 splitlines 拆开。
-    write_new(directory / "RAW_TRANSPORT.json", {
-        "returncode": rc, "stdout": stdout, "stderr": stderr, "queue_id": queue_id,
-        "elapsed_seconds": elapsed, "at_utc": datetime.now(timezone.utc).isoformat()})
-    rows = response_rows(stdout)
-    result = {"returncode": rc, "stdout": stdout, "stderr": stderr, "queue_id": queue_id,
-              "elapsed_seconds": elapsed, "at_utc": datetime.now(timezone.utc).isoformat(), "rows": rows}
-    write_new(directory / "TRANSPORT.json", result)
-    if len(rows) == 1:
-        write_new(directory / "RESPONSE.json", rows[0])
+@contextlib.contextmanager
+def cache_lock(directory):
+    """Only coordinate this request's local publication, never its remote wait."""
+    path = directory / "CACHE.lock"
+    if directory.is_symlink() or path.is_symlink():
+        raise ValueError("aliased request cache")
+    with path.open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+            if os.fstat(stream.fileno()).st_size == 0:
+                stream.write(b"0"); stream.flush()
+            deadline = time.monotonic() + 10
+            while True:
+                stream.seek(0)
+                try:
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise BlockingIOError("original request cache publication is busy") from None
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                stream.seek(0); msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+def cache_parts(directory):
+    if directory.is_symlink():
+        raise ValueError("aliased response cache")
+    result = {}
+    for name in ("RAW_TRANSPORT.json", "TRANSPORT.json", "RESPONSE.json"):
+        path = directory / name
+        if path.is_symlink():
+            raise ValueError("aliased response cache member")
+        if path.exists():
+            result[name] = read(path)
     return result
+
+
+def publish_cache_record(path, value):
+    """Publish whole bytes without replacing evidence; interrupted temps stay private."""
+    fd, temporary = tempfile.mkstemp(prefix=".cache-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.write("\n"); stream.flush(); os.fsync(stream.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            if read(path) != value:
+                raise ValueError("concurrent response cache differs from original result") from None
+        if hasattr(os, "O_DIRECTORY"):
+            directory_fd = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+    finally:
+        os.unlink(temporary)
+
+
+def complete_cache(directory, expected, elapsed):
+    """Validate every existing part before filling missing parts, preserving bytes."""
+    parts = cache_parts(directory)
+    for name in ("RAW_TRANSPORT.json", "TRANSPORT.json"):
+        if name in parts and (not isinstance(parts[name], dict)
+                or any(parts[name].get(k) != v for k, v in expected.items())):
+            raise ValueError("cached transport disagrees with original xdev result")
+    raw = parts.get("RAW_TRANSPORT.json")
+    if raw is None:
+        metadata = parts.get("TRANSPORT.json", {})
+        raw = {**expected, "elapsed_seconds": metadata.get("elapsed_seconds", elapsed),
+               "at_utc": metadata.get("at_utc", datetime.now(timezone.utc).isoformat())}
+    # Keep the raw receipt even when the application JSON cannot be decoded.
+    try:
+        rows = response_rows(expected["stdout"])
+    except (ValueError, TypeError):
+        if not parts:
+            directory.mkdir(exist_ok=True)
+            publish_cache_record(directory / "RAW_TRANSPORT.json", raw)
+        raise
+    if "TRANSPORT.json" in parts and parts["TRANSPORT.json"].get("rows") != rows:
+        raise ValueError("cached rows disagree with original xdev result")
+    if "RESPONSE.json" in parts and (len(rows) != 1 or parts["RESPONSE.json"] != rows[0]):
+        raise ValueError("cached response disagrees with original xdev result")
+    transport = parts.get("TRANSPORT.json", {**raw, "rows": rows})
+    values = {"RAW_TRANSPORT.json": raw, "TRANSPORT.json": transport}
+    if len(rows) == 1:
+        values["RESPONSE.json"] = rows[0]
+    directory.mkdir(exist_ok=True)
+    for name, value in values.items():
+        if name not in parts:
+            publish_cache_record(directory / name, value)
+    return transport
+
+
+def cache_target(directory, expected, *, default_late):
+    """Select one archive without turning a partial original into a second response."""
+    parts = cache_parts(directory)
+    late = directory / "late-result"
+    late_parts = cache_parts(late)
+    if "RESPONSE.json" in parts and "RESPONSE.json" in late_parts:
+        raise ValueError("ambiguous original response archives")
+    pending = {"queue_id": expected["queue_id"], "returncode": 124, "stdout": "", "stderr": ""}
+    recorded = [parts[name] for name in ("RAW_TRANSPORT.json", "TRANSPORT.json") if name in parts]
+    old_wait = (recorded and "RESPONSE.json" not in parts
+                and all(isinstance(row, dict) and all(row.get(k) == v for k, v in pending.items()) for row in recorded)
+                and ("TRANSPORT.json" not in parts or parts["TRANSPORT.json"].get("rows") == []))
+    try:
+        rows = response_rows(expected["stdout"])
+    except (ValueError, TypeError):
+        if late_parts or (parts and not old_wait):
+            raise
+        # Let complete_cache preserve the first undecodable raw receipt.
+        return late if old_wait or default_late or late.exists() else directory
+    for existing in ([late_parts] if old_wait else [parts, late_parts]):
+        for name in ("RAW_TRANSPORT.json", "TRANSPORT.json"):
+            if name in existing and (not isinstance(existing[name], dict)
+                    or any(existing[name].get(k) != v for k, v in expected.items())):
+                raise ValueError("cached transport disagrees with original xdev result")
+        if "TRANSPORT.json" in existing and existing["TRANSPORT.json"].get("rows") != rows:
+            raise ValueError("cached rows disagree with original xdev result")
+        if "RESPONSE.json" in existing and (len(rows) != 1 or existing["RESPONSE.json"] != rows[0]):
+            raise ValueError("cached response disagrees with original xdev result")
+    if "RESPONSE.json" in parts:
+        return directory
+    if late_parts:
+        return late
+    if parts and not old_wait:
+        return directory
+    return late if old_wait or default_late or late.exists() else directory
+
+
+def save_response(directory, rc, stdout, stderr, queue_id, elapsed):
+    expected = {"returncode": rc, "stdout": stdout, "stderr": stderr, "queue_id": queue_id}
+    with cache_lock(directory):
+        # An observer can finish publication after run_ps returns and before
+        # invoke saves. Use that same archive; preserve an earlier WAITING record.
+        pending = rc == 124 and not stdout and not stderr
+        target = directory if pending else cache_target(directory, expected, default_late=False)
+        return complete_cache(target, expected, elapsed)
 
 
 def invoke(directory, script, http_timeout, wait):
@@ -251,23 +390,10 @@ def reconcile(directory):
     output = base64.b64decode(result["out"]).decode("utf-8", "replace").replace("\r\n", "\n")
     error = base64.b64decode(result["err"]).decode("utf-8", "replace").replace("\r\n", "\n")
     rc = int(result["rc"])
-    late = directory / "late-result"
-    cached = directory if (directory / "RESPONSE.json").exists() else late
-    if cached.exists():
-        expected = {"queue_id": q, "returncode": rc, "stdout": output, "stderr": error}
-        original = read(cached / "RAW_TRANSPORT.json")
-        transport = read(cached / "TRANSPORT.json")
-        if any(original.get(k) != v or transport.get(k) != v for k, v in expected.items()):
-            raise ValueError("cached transport disagrees with original xdev result")
-        rows = response_rows(output)
-        if transport["rows"] != rows:
-            raise ValueError("cached rows disagree with original xdev result")
-        response = cached / "RESPONSE.json"
-        if response.exists() and (len(rows) != 1 or read(response) != rows[0]):
-            raise ValueError("cached response disagrees with original xdev result")
-        return transport
-    late.mkdir()
-    return save_response(late, rc, output, error, q, 0.0)
+    expected = {"queue_id": q, "returncode": rc, "stdout": output, "stderr": error}
+    with cache_lock(directory):
+        target = cache_target(directory, expected, default_late=True)
+        return complete_cache(target, expected, 0.0)
 
 
 def report(state, action, result, job_id=None):
@@ -277,7 +403,7 @@ def report(state, action, result, job_id=None):
         if action in ("poll", "result") and job_id and response.get("status") == "complete":
             terminal = state / "jobs" / job_id / "TERMINAL.json"
             if not terminal.exists():
-                write_new(terminal, row)
+                publish_cache_record(terminal, row)
         print("XDEV_JSON " + json.dumps(row, ensure_ascii=False))
         status = response.get("status", row.get("status", "UNKNOWN"))
         print(f"XDEV_RSTUDIO {status} job_id={job_id or '-'}")
