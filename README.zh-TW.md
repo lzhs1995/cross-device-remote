@@ -67,6 +67,8 @@ xdev run -c '[DateTime]::UtcNow.ToString("o")' --timeout 20
 
 指定 RStudio／ClaudeR 時，使用 [完整 RStudio 配方](recipes/windows-rstudio-clauder.md)，不能以成功的 Rscript 或直接 Mplus 代替。Windows 本機與 Mac 遠端工作流應使用同一份已批准科學腳本。
 
+觀看 [30 秒概覽](https://youtu.be/6u7ZBgJi7BA) 或跟著 [2 分鐘操作示範](https://youtu.be/6mEuAU9DO8Y)，從 Mac 提交 R 作業到 Windows RStudio，再取回以八筆合成讀數算出的兩組平均數。
+
 `wait`、`rscript` 與 `mplus --max` 限制 Mac 等待，不是 Windows 模型執行時間。科學 worker 必須自行遵守有限引擎預算；`run --timeout` 語義不同，可能終止該命令的程序樹。
 
 ## 架構
