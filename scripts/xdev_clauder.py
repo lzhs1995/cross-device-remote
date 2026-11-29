@@ -448,7 +448,8 @@ def terminal_outcome(row, job_id):
     response = row.get("response")
     if not isinstance(response, dict) or response.get("status") != "complete":
         raise ValueError("invalid original terminal outcome")
-    for source in (row, response):
+    metadata = response.get("metadata")
+    for source in (row, response, metadata if isinstance(metadata, dict) else {}):
         if "job_id" in source and not same_json(source["job_id"], job_id):
             raise ValueError("terminal belongs to a different original job")
     outcome = {"job_id": job_id, "response": response}
@@ -460,6 +461,109 @@ def terminal_outcome(row, job_id):
         # Omitted output cannot be declared equal from status/success alone.
         outcome["full_receipt"] = row["full_receipt"]
     return outcome
+
+
+def terminal_request(state, request_id, job_id):
+    """Bind a saved observation to this job without inventing a new request."""
+    request_id = name(request_id, "original terminal request-id")
+    directory = state / "requests" / request_id
+    intent_path = directory / "INTENT.json"
+    if directory.parent.is_symlink() or directory.is_symlink() or intent_path.is_symlink():
+        raise ValueError("aliased terminal request")
+    intent = read(intent_path)
+    if (not isinstance(intent, dict) or not same_json(intent.get("request_id"), request_id)
+            or not same_json(intent.get("job_id"), job_id) or intent.get("action") not in ("poll", "submit")):
+        raise ValueError("terminal request does not belong to this original job")
+    payload = intent.get("payload")
+    if payload is not None:
+        required = {"check_job": job_id} if intent["action"] == "poll" else {"job_id": job_id, "async": True}
+        if (not contains_json(payload, required)
+                or (intent["action"] == "poll" and not same_json(payload, required))):
+            raise ValueError("terminal request payload belongs to a different job")
+    if intent["action"] == "submit":
+        submit = read(state / "jobs" / job_id / "SUBMIT_INTENT.json")
+        if not same_json(submit.get("request_id"), request_id):
+            raise ValueError("terminal does not come from the original submission")
+        if "code_sha256" in submit:
+            code = payload.get("code") if isinstance(payload, dict) else None
+            if not isinstance(code, str) or not same_json(submit["code_sha256"], hashlib.sha256(code.encode("utf-8")).hexdigest()):
+                raise ValueError("terminal submission differs from the original code claim")
+    return directory, intent
+
+
+def cached_terminal(state, job_id):
+    """Authenticate the old terminal through its original signed queue result."""
+    path = state / "jobs" / job_id / "TERMINAL.json"
+    if path.is_symlink():
+        raise ValueError("aliased original terminal")
+    saved = read(path)
+    outcome = terminal_outcome(saved, job_id)
+    pending = {"returncode": 124, "rows": [], "stderr": "Original terminal provenance is unavailable or ambiguous"}
+    request_id = saved.get("request_id")
+    if request_id is None:
+        # Older rows may omit request_id. Inspect only this binding's archives;
+        # a matching local copy selects a candidate but never authenticates it.
+        candidates = []
+        request_root = state / "requests"
+        if request_root.is_symlink():
+            raise ValueError("aliased terminal request root")
+        if not request_root.is_dir():
+            return pending
+        for directory in sorted(request_root.iterdir()):
+            if not directory.is_dir() or directory.is_symlink():
+                continue
+            try:
+                candidate, _ = terminal_request(state, directory.name, job_id)
+            except (OSError, ValueError):
+                continue
+            for archive in (candidate, candidate / "late-result"):
+                source = archive / "RESPONSE.json"
+                if not source.is_file() or source.is_symlink() or archive.is_symlink():
+                    continue
+                try:
+                    matched = same_json(terminal_outcome(read(source), job_id), outcome)
+                except (OSError, ValueError):
+                    continue
+                if matched:
+                    candidates.append(directory.name)
+        if len(candidates) != 1:
+            return pending
+        request_id = candidates[0]
+    try:
+        directory, intent = terminal_request(state, request_id, job_id)
+        result = reconcile(directory)
+    except FileNotFoundError:
+        return pending
+    if result.get("returncode") == 124:
+        return result
+    rows = result.get("rows", [])
+    if type(result.get("returncode")) is not int or result["returncode"] != 0 or len(rows) != 1:
+        raise ValueError("original queue result does not confirm the cached terminal")
+    row = rows[0]
+    if not same_json(terminal_outcome(row, job_id), outcome):
+        raise ValueError("cached terminal disagrees with original signed outcome")
+    if "request_id" in row and not same_json(row["request_id"], request_id):
+        raise ValueError("signed terminal belongs to a different original request")
+    payload = intent.get("payload")
+    digest_matches = False
+    if "payload_sha256" in row:
+        if not isinstance(payload, dict):
+            raise ValueError("signed terminal payload has no original intent")
+        digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode("utf-8")).hexdigest()
+        if not same_json(row["payload_sha256"], digest):
+            raise ValueError("signed terminal payload differs from original request")
+        digest_matches = True
+    response = row["response"]
+    metadata = response.get("metadata")
+    if not digest_matches and not any(same_json(source.get("job_id"), job_id)
+                                      for source in (row, response, metadata or {}) if isinstance(source, dict)):
+        return pending
+    identity = row.get("identity")
+    binding = read(state / "BINDING.json")
+    if isinstance(identity, dict) and any(k != "identity_seconds" and k in binding
+                                        and not same_json(v, binding[k]) for k, v in identity.items()):
+        raise ValueError("signed terminal belongs to a different RStudio binding")
+    return result
 
 
 def report(state, action, result, job_id=None):
@@ -523,8 +627,10 @@ def run(args):
         if not (state / "jobs" / job_id / "SUBMIT_INTENT.json").exists():
             raise ValueError("Unknown job for this binding; preserve the original submit state")
         terminal = state / "jobs" / job_id / "TERMINAL.json"
+        if terminal.is_symlink():
+            raise ValueError("aliased original terminal")
         if terminal.exists():
-            return report(state, args.action, {"returncode": 0, "rows": [read(terminal)]}, job_id)
+            return report(state, args.action, cached_terminal(state, job_id), job_id)
         payload = {"check_job": job_id}
         request_id = name(args.request_id or ("poll-" + uuid.uuid4().hex), "request-id")
     else:

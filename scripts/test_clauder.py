@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -54,24 +55,6 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(client.run(self.args()), 124)
             with self.assertRaises(FileExistsError):
                 client.run(self.args(request_id="replay"))
-            self.assertEqual(transport.call_count, 1)
-
-    def test_complete_poll_is_cached_before_next_poll(self):
-        with patch.object(client, "invoke", return_value=self.result()):
-            client.run(self.args())
-        with patch.object(client, "invoke", return_value=self.result("complete", output="done")) as transport:
-            self.assertEqual(client.run(self.args("poll", request_id="poll1")), 0)
-            self.assertEqual(client.run(self.args("poll", request_id="poll2")), 0)
-            self.assertEqual(transport.call_count, 1)
-
-    def test_failed_async_is_not_success_or_resubmitted(self):
-        result = {"returncode": 0, "rows": [{"status": "HTTP_RESPONSE",
-                  "response": {"status": "complete", "success": False, "error": "model failed"}}]}
-        with patch.object(client, "invoke", return_value=self.result()):
-            client.run(self.args())
-        with patch.object(client, "invoke", return_value=result) as transport:
-            self.assertEqual(client.run(self.args("poll", request_id="poll1")), 3)
-            self.assertEqual(client.run(self.args("poll", request_id="poll2")), 3)
             self.assertEqual(transport.call_count, 1)
 
     def test_sync_request_id_is_exclusive(self):
@@ -158,6 +141,130 @@ class QueueReceiptTests(unittest.TestCase):
                 client.reconcile(self.request)
             submit.assert_not_called()
         self.assertFalse((self.request / "late-result").exists())
+
+    def seed_poll(self, *, success=True):
+        self.state = self.root / "state"
+        self.state.mkdir()
+        binding = {"session_name": "study", "port": 8787, "r_pid": 101, "rstudio_pid": 100,
+                   "binding_id": "original", "r_birth_utc": "2026-11-02T00:00:00Z"}
+        client.write_new(self.state / "BINDING.json", binding)
+        code = self.root / "worker.R"
+        code.write_text("1+1", encoding="utf-8")
+        self.poll_args = argparse.Namespace(action="poll", request_id="poll2", job_id="job1",
+                                            http_timeout=25, wait=0, state=str(self.state))
+        submit_args = argparse.Namespace(**{**vars(self.poll_args), "action": "submit", "request_id": "submit1",
+                                            "code_file": str(code), "agent_id": "test"})
+        response = {"status": "complete", "success": success}
+        response.update({"output": "done"} if success else {"error": "model failed"})
+        self.original_row = {"request_id": "poll1", "status": "HTTP_RESPONSE",
+                             "response": response, "payload_sha256": hashlib.sha256(b'{"check_job": "job1"}').hexdigest()}
+        def transport(script, *, on_queued, **kwargs):
+            poll = submit.call_count == 2
+            queue_id = 101 if poll else 100
+            on_queued(queue_id)
+            row = self.remote_result(queue_id, row=self.original_row if poll else None)
+            return 0, "XDEV_JSON " + json.dumps(row) + "\n", "", queue_id
+        with patch.object(self.core, "run_ps", side_effect=transport) as submit:
+            self.assertEqual(client.run(submit_args), 0)
+            first = argparse.Namespace(**{**vars(self.poll_args), "request_id": "poll1"})
+            self.assertEqual(client.run(first), 0 if success else 3)
+            self.assertEqual(submit.call_count, 2)
+        self.terminal = self.state / "jobs" / "job1" / "TERMINAL.json"
+        self.first_poll = self.state / "requests" / "poll1"
+        self.signed_poll = self.remote / "results" / "101.json"
+        return self.terminal.read_bytes()
+
+    def cached_poll(self):
+        with patch.object(self.core, "run_ps", side_effect=AssertionError("cache hit must not enqueue")) as submit:
+            try:
+                return client.run(self.poll_args)
+            finally:
+                submit.assert_not_called()
+                self.assertFalse((self.state / "requests" / "poll2").exists())
+
+    def test_complete_poll_is_cached_before_next_poll(self):
+        before = self.seed_poll()
+        with patch.object(self.core.wbagent, "read_result", wraps=self.core.wbagent.read_result) as signed:
+            self.assertEqual(self.cached_poll(), 0)
+            signed.assert_called_once_with(101)
+        self.assertEqual(self.terminal.read_bytes(), before)
+
+    def test_failed_async_is_not_success_or_resubmitted(self):
+        before = self.seed_poll(success=False)
+        self.assertEqual(self.cached_poll(), 3)
+        self.assertEqual(self.terminal.read_bytes(), before)
+
+    def test_cached_poll_waits_for_missing_or_invalid_original_signature(self):
+        before = self.seed_poll()
+        signed = self.signed_poll.read_bytes()
+        self.signed_poll.unlink()
+        self.assertEqual(self.cached_poll(), 124)
+        record = json.loads(signed)
+        record["mac"] = "invalid"
+        self.signed_poll.write_text(json.dumps(record), encoding="utf-8")
+        self.assertEqual(self.cached_poll(), 124)
+        self.signed_poll.write_bytes(signed)
+        self.assertEqual(self.cached_poll(), 0)
+        self.assertEqual(self.terminal.read_bytes(), before)
+
+    def test_cached_poll_rejects_changed_outcome_without_rewriting_it(self):
+        self.seed_poll(success=False)
+        for changes in ({"success": 0}, {"output": "new"}):
+            with self.subTest(changes=changes):
+                row = {**self.original_row, "response": {**self.original_row["response"], **changes}}
+                raw = json.dumps(row).encode()
+                self.terminal.write_bytes(raw)
+                with self.assertRaises(ValueError):
+                    self.cached_poll()
+                self.assertEqual(self.terminal.read_bytes(), raw)
+
+    def test_cached_poll_rejects_inconsistent_original_intent(self):
+        self.seed_poll()
+        path = self.first_poll / "INTENT.json"
+        intent = client.read(path)
+        for change in ({"request_id": "moved"}, {"job_id": "job2"}, {"payload": {"check_job": "job2"}}):
+            with self.subTest(change=change):
+                path.write_text(json.dumps({**intent, **change}), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    self.cached_poll()
+
+    def test_legacy_poll_with_one_source_resolves_but_two_sources_remain_pending(self):
+        self.seed_poll()
+        legacy = dict(self.original_row)
+        legacy.pop("request_id")
+        self.terminal.write_text(json.dumps(legacy), encoding="utf-8")
+        self.assertEqual(self.cached_poll(), 0)
+        another = self.state / "requests" / "poll3"
+        another.mkdir()
+        intent = {**client.read(self.first_poll / "INTENT.json"), "request_id": "poll3"}
+        client.write_new(another / "INTENT.json", intent)
+        other_row = {**self.original_row, "request_id": "poll3"}
+        client.write_new(another / "RESPONSE.json", other_row)
+        (another / "queue.stderr").write_bytes(b"XDEV_QUEUED id=103\n")
+        client.write_new(another / "QUEUE.json", {"job_id": 103})
+        self.remote_result(103, row=other_row)
+        self.assertEqual(self.cached_poll(), 124)
+        self.terminal.write_text(json.dumps(other_row), encoding="utf-8")
+        with patch.object(self.core.wbagent, "read_result", wraps=self.core.wbagent.read_result) as signed:
+            self.assertEqual(self.cached_poll(), 0)
+            signed.assert_called_once_with(103)
+
+    def test_cached_poll_checks_signed_request_and_payload_against_original_intent(self):
+        before = self.seed_poll()
+        # Exercise a recovered request that has only its original queue marker.
+        for name in ("RAW_TRANSPORT.json", "TRANSPORT.json", "RESPONSE.json"):
+            (self.first_poll / name).unlink()
+        for change in ({"request_id": "foreign"}, {"payload_sha256": "0" * 64}):
+            with self.subTest(change=change):
+                self.signed_poll.unlink()
+                self.remote_result(101, row={**self.original_row, **change})
+                with self.assertRaises(ValueError):
+                    self.cached_poll()
+                self.assertEqual(self.terminal.read_bytes(), before)
+                archive = self.first_poll / "late-result"
+                for receipt in archive.iterdir():
+                    receipt.unlink()
+                archive.rmdir()
 
     def test_reconcile_rejects_old_polluted_id_despite_available_result(self):
         self.archived("local diagnostic XDEV_QUEUED id=17\nXDEV_QUEUED id=13765\n", 17)
