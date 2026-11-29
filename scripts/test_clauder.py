@@ -3,6 +3,7 @@
 import argparse
 import base64
 import json
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -111,14 +112,17 @@ class QueueReceiptTests(unittest.TestCase):
     """Exercise transport boundaries using archived stderr, never a real queue."""
 
     def setUp(self):
-        import xdev_core
-        self.core = xdev_core
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.request = self.root / "request"
         self.request.mkdir()
         self.remote = self.root / "remote"
         (self.remote / "results").mkdir(parents=True)
+        config = self.root / "config.json"
+        config.write_text(json.dumps({"state_dir": str(self.remote)}), encoding="utf-8")
+        with patch.dict(os.environ, {"XDEV_CONFIG": str(config)}):
+            import xdev_core
+        self.core = xdev_core
         self.state_patch = patch.object(self.core, "STATE", self.remote)
         self.state_patch.start()
         self.root_patch = patch.object(self.core.wbagent, "ROOT", self.remote)
@@ -132,7 +136,7 @@ class QueueReceiptTests(unittest.TestCase):
 
     def archived(self, text, stored_id=13765):
         if text is not None:
-            (self.request / "queue.stderr").write_text(text, encoding="utf-8")
+            (self.request / "queue.stderr").write_bytes(text.encode("utf-8"))
         if stored_id is not None:
             client.write_new(self.request / "QUEUE.json", {"job_id": stored_id})
 
