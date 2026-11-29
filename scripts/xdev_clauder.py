@@ -50,6 +50,22 @@ def read(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
+def same_json(left, right):
+    """Compare signed JSON values without Python's bool/int/float coercion."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(same_json(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(same_json(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def contains_json(record, expected):
+    return isinstance(record, dict) and all(k in record and same_json(record[k], v)
+                                             for k, v in expected.items())
+
+
 def ps(value):
     return "'" + str(value).replace("'", "''") + "'"
 
@@ -199,8 +215,22 @@ def original_queue_id(directory):
         raise ValueError("expected one original xdev queue ID in queue.stderr")
     job_id = ids.pop()
     saved = directory / "QUEUE.json"
+    if saved.is_symlink():
+        raise ValueError("aliased original queue receipt")
     if saved.exists():
-        recorded = read(saved)["job_id"]
+        contents = saved.read_bytes()
+        try:
+            record = json.loads(contents.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            # Legacy write_new could stop mid-write after the original marker
+            # was flushed. Accept only its exact correct-ID serialization prefix,
+            # with either platform's text newline. Keep those original bytes.
+            expected = json.dumps({"job_id": job_id}, ensure_ascii=False, indent=2) + "\n"
+            candidates = (expected.encode("utf-8"), expected.replace("\n", "\r\n").encode("utf-8"))
+            if any(len(contents) < len(full) and full.startswith(contents) for full in candidates):
+                return job_id
+            raise ValueError("damaged queue receipt is not an original-ID write prefix") from None
+        recorded = record.get("job_id") if isinstance(record, dict) else None
         if type(recorded) is not int or recorded != job_id:
             raise ValueError("original queue receipt disagrees with queue.stderr")
     return job_id
@@ -256,8 +286,11 @@ def cache_parts(directory):
     return result
 
 
-def publish_cache_record(path, value):
+def publish_cache_record(path, value, *, equivalent=same_json):
     """Publish whole bytes without replacing evidence; interrupted temps stay private."""
+    path = Path(path)
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ValueError("aliased published record")
     fd, temporary = tempfile.mkstemp(prefix=".cache-", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -266,7 +299,7 @@ def publish_cache_record(path, value):
         try:
             os.link(temporary, path)
         except FileExistsError:
-            if read(path) != value:
+            if path.is_symlink() or not equivalent(read(path), value):
                 raise ValueError("concurrent response cache differs from original result") from None
         if hasattr(os, "O_DIRECTORY"):
             directory_fd = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
@@ -282,8 +315,7 @@ def complete_cache(directory, expected, elapsed):
     """Validate every existing part before filling missing parts, preserving bytes."""
     parts = cache_parts(directory)
     for name in ("RAW_TRANSPORT.json", "TRANSPORT.json"):
-        if name in parts and (not isinstance(parts[name], dict)
-                or any(parts[name].get(k) != v for k, v in expected.items())):
+        if name in parts and not contains_json(parts[name], expected):
             raise ValueError("cached transport disagrees with original xdev result")
     raw = parts.get("RAW_TRANSPORT.json")
     if raw is None:
@@ -298,9 +330,9 @@ def complete_cache(directory, expected, elapsed):
             directory.mkdir(exist_ok=True)
             publish_cache_record(directory / "RAW_TRANSPORT.json", raw)
         raise
-    if "TRANSPORT.json" in parts and parts["TRANSPORT.json"].get("rows") != rows:
+    if "TRANSPORT.json" in parts and not same_json(parts["TRANSPORT.json"].get("rows"), rows):
         raise ValueError("cached rows disagree with original xdev result")
-    if "RESPONSE.json" in parts and (len(rows) != 1 or parts["RESPONSE.json"] != rows[0]):
+    if "RESPONSE.json" in parts and (len(rows) != 1 or not same_json(parts["RESPONSE.json"], rows[0])):
         raise ValueError("cached response disagrees with original xdev result")
     transport = parts.get("TRANSPORT.json", {**raw, "rows": rows})
     values = {"RAW_TRANSPORT.json": raw, "TRANSPORT.json": transport}
@@ -323,8 +355,8 @@ def cache_target(directory, expected, *, default_late):
     pending = {"queue_id": expected["queue_id"], "returncode": 124, "stdout": "", "stderr": ""}
     recorded = [parts[name] for name in ("RAW_TRANSPORT.json", "TRANSPORT.json") if name in parts]
     old_wait = (recorded and "RESPONSE.json" not in parts
-                and all(isinstance(row, dict) and all(row.get(k) == v for k, v in pending.items()) for row in recorded)
-                and ("TRANSPORT.json" not in parts or parts["TRANSPORT.json"].get("rows") == []))
+                and all(contains_json(row, pending) for row in recorded)
+                and ("TRANSPORT.json" not in parts or same_json(parts["TRANSPORT.json"].get("rows"), [])))
     try:
         rows = response_rows(expected["stdout"])
     except (ValueError, TypeError):
@@ -334,12 +366,11 @@ def cache_target(directory, expected, *, default_late):
         return late if old_wait or default_late or late.exists() else directory
     for existing in ([late_parts] if old_wait else [parts, late_parts]):
         for name in ("RAW_TRANSPORT.json", "TRANSPORT.json"):
-            if name in existing and (not isinstance(existing[name], dict)
-                    or any(existing[name].get(k) != v for k, v in expected.items())):
+            if name in existing and not contains_json(existing[name], expected):
                 raise ValueError("cached transport disagrees with original xdev result")
-        if "TRANSPORT.json" in existing and existing["TRANSPORT.json"].get("rows") != rows:
+        if "TRANSPORT.json" in existing and not same_json(existing["TRANSPORT.json"].get("rows"), rows):
             raise ValueError("cached rows disagree with original xdev result")
-        if "RESPONSE.json" in existing and (len(rows) != 1 or existing["RESPONSE.json"] != rows[0]):
+        if "RESPONSE.json" in existing and (len(rows) != 1 or not same_json(existing["RESPONSE.json"], rows[0])):
             raise ValueError("cached response disagrees with original xdev result")
     if "RESPONSE.json" in parts:
         return directory
@@ -370,7 +401,8 @@ def invoke(directory, script, http_timeout, wait):
                 raise ValueError("expected a positive xdev queue ID")
             journal.write(f"XDEV_QUEUED id={job_id}\n")
             journal.flush()
-            write_new(directory / "QUEUE.json", {"job_id": job_id})
+            os.fsync(journal.fileno())
+            publish_cache_record(directory / "QUEUE.json", {"job_id": job_id})
 
         began = time.monotonic()
         rc, out, err, queue_id = core.run_ps(script, timeout=http_timeout + 20,
@@ -396,14 +428,49 @@ def reconcile(directory):
         return complete_cache(target, expected, 0.0)
 
 
+def publish_binding(state, result):
+    """Live and recovered binds share the same success and publication boundary."""
+    rows = result.get("rows", [])
+    if (type(result.get("returncode")) is not int or result["returncode"] != 0
+            or len(rows) != 1 or rows[0].get("status") != "BOUND"):
+        return
+    identity = rows[0].get("identity")
+    if not isinstance(identity, dict):
+        raise ValueError("successful bind has no identity")
+    binding = {**read(state / "BIND_INTENT.json"), **identity}
+    publish_cache_record(state / "BINDING.json", binding)
+
+
+def terminal_outcome(row, job_id):
+    """Keep outcome/identity; request timestamps and transport timing may vary."""
+    if not isinstance(row, dict) or row.get("status") != "HTTP_RESPONSE":
+        raise ValueError("invalid original terminal receipt")
+    response = row.get("response")
+    if not isinstance(response, dict) or response.get("status") != "complete":
+        raise ValueError("invalid original terminal outcome")
+    for source in (row, response):
+        if "job_id" in source and not same_json(source["job_id"], job_id):
+            raise ValueError("terminal belongs to a different original job")
+    outcome = {"job_id": job_id, "response": response}
+    if "identity" in row:
+        if not isinstance(row["identity"], dict):
+            raise ValueError("invalid original terminal identity")
+        outcome["identity"] = {k: v for k, v in row["identity"].items() if k != "identity_seconds"}
+    if "full_receipt" in row:
+        # Omitted output cannot be declared equal from status/success alone.
+        outcome["full_receipt"] = row["full_receipt"]
+    return outcome
+
+
 def report(state, action, result, job_id=None):
     if result["returncode"] == 0 and len(result.get("rows", [])) == 1:
         row = result["rows"][0]
         response = row.get("response", {})
         if action in ("poll", "result") and job_id and response.get("status") == "complete":
             terminal = state / "jobs" / job_id / "TERMINAL.json"
-            if not terminal.exists():
-                publish_cache_record(terminal, row)
+            terminal_outcome(row, job_id)
+            publish_cache_record(terminal, row, equivalent=lambda old, new:
+                                 same_json(terminal_outcome(old, job_id), terminal_outcome(new, job_id)))
         print("XDEV_JSON " + json.dumps(row, ensure_ascii=False))
         status = response.get("status", row.get("status", "UNKNOWN"))
         print(f"XDEV_RSTUDIO {status} job_id={job_id or '-'}")
@@ -439,16 +506,14 @@ def run(args):
         directory = state / "requests" / "bind"
         directory.mkdir(parents=True)
         result = invoke(directory, binding_script(binding) + "\nEmit @{status='BOUND'; identity=$Identity}\n", args.http_timeout, args.wait)
-        if result["returncode"] == 0 and len(result["rows"]) == 1 and result["rows"][0]["status"] == "BOUND":
-            binding.update(result["rows"][0]["identity"])
-            write_new(state / "BINDING.json", binding)
+        publish_binding(state, result)
         return report(state, args.action, result)
     if args.action == "result":
         request_id = name(args.request_id, "request-id")
         directory = state / "requests" / request_id
         result = reconcile(directory)
-        if request_id == "bind" and not (state / "BINDING.json").exists() and len(result.get("rows", [])) == 1 and result["rows"][0].get("status") == "BOUND":
-            write_new(state / "BINDING.json", {**read(state / "BIND_INTENT.json"), **result["rows"][0]["identity"]})
+        if request_id == "bind":
+            publish_binding(state, result)
         intent = directory / "INTENT.json"
         job_id = read(intent).get("job_id") if intent.exists() else None
         return report(state, args.action, result, job_id)

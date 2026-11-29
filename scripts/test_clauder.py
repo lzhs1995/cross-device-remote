@@ -143,10 +143,11 @@ class QueueReceiptTests(unittest.TestCase):
         if stored_id is not None:
             client.write_new(self.request / "QUEUE.json", {"job_id": stored_id})
 
-    def remote_result(self, queue_id=13765):
-        row = {"status": "HTTP_RESPONSE", "response": {"success": True, "status": "submitted"}}
+    def remote_result(self, queue_id=13765, *, row=None, rc=0):
+        if row is None:
+            row = {"status": "HTTP_RESPONSE", "response": {"success": True, "status": "submitted"}}
         output = "XDEV_JSON " + json.dumps(row) + "\n"
-        record = {"id": queue_id, "rc": 0, "out": base64.b64encode(output.encode()).decode(), "err": ""}
+        record = {"id": queue_id, "rc": rc, "out": base64.b64encode(output.encode()).decode(), "err": ""}
         record["mac"] = self.core.wbagent.sign("res", queue_id, record["rc"], record["out"], record["err"])
         client.write_new(self.remote / "results" / f"{queue_id}.json", record)
         return row
@@ -191,6 +192,45 @@ class QueueReceiptTests(unittest.TestCase):
             result = client.reconcile(self.request)
         self.assertEqual(result["queue_id"], 13765)
         self.assertEqual(result["rows"], [expected])
+
+    def test_legacy_queue_receipt_truncated_at_any_byte_recovers_signed_result(self):
+        self.archived("XDEV_QUEUED id=13765\n", None)
+        expected = self.remote_result()
+        path = self.request / "QUEUE.json"
+        with patch.object(self.core, "run_ps", side_effect=AssertionError("must not resubmit")):
+            for newline in (b"\n", b"\r\n"):
+                original = newline.join((b"{", b'  "job_id": 13765', b"}", b""))
+                for end in range(len(original) + 1):
+                    with self.subTest(newline=newline, end=end):
+                        partial = original[:end]
+                        path.write_bytes(partial)
+                        result = client.reconcile(self.request)
+                        self.assertEqual(result["queue_id"], 13765)
+                        self.assertEqual(result["rows"], [expected])
+                        self.assertEqual(path.read_bytes(), partial)
+
+    def test_foreign_or_impossible_queue_prefix_refused_even_with_signed_result(self):
+        self.archived("XDEV_QUEUED id=13765\n", None)
+        self.remote_result()
+        path = self.request / "QUEUE.json"
+        for invalid in (b'{\n  "job_id": 13766', b'{"job_id":13766}', b'{ "job', b'\xff', b'null'):
+            with self.subTest(invalid=invalid):
+                path.write_bytes(invalid)
+                self.assert_rejected_without_replay()
+                self.assertEqual(path.read_bytes(), invalid)
+
+    def test_legacy_partial_receipt_waits_for_original_signed_result(self):
+        self.archived("XDEV_QUEUED id=13765\n", None)
+        path = self.request / "QUEUE.json"
+        partial = b'{\r\n  "job_id": 137'
+        path.write_bytes(partial)
+        with patch.object(self.core, "run_ps", side_effect=AssertionError("must not resubmit")):
+            result = client.reconcile(self.request)
+            self.assertEqual((result["returncode"], result["queue_id"], result["rows"]), (124, 13765, []))
+            self.assertFalse((self.request / "late-result").exists())
+            expected = self.remote_result()
+            self.assertEqual(client.reconcile(self.request)["rows"], [expected])
+        self.assertEqual(path.read_bytes(), partial)
 
     def test_unknown_result_stays_on_original_id_without_replay(self):
         self.archived("XDEV_QUEUED id=13765\n")
@@ -473,6 +513,115 @@ class QueueReceiptTests(unittest.TestCase):
             result = client.invoke(self.request, "# synthetic", 1, 1)
         self.assertEqual(submit.call_count, 1)
         self.assertEqual(result["queue_id"], 13765)
+
+    def bind_fixture(self, *, rc=0):
+        state = self.root / "state"
+        self.request = state / "requests" / "bind"
+        self.request.mkdir(parents=True)
+        binding = {"binding_id": "b1", "session_name": "study", "r_pid": 101,
+                   "rstudio_pid": 100, "port": 8787}
+        identity = {"r_birth_utc": "2026-11-02T00:00:00Z", "identity_seconds": 0.4}
+        client.write_new(state / "BIND_INTENT.json", binding)
+        self.archived("XDEV_QUEUED id=13765\n")
+        self.remote_result(row={"status": "BOUND", "identity": identity}, rc=rc)
+        args = argparse.Namespace(action="result", state=str(state), request_id="bind",
+                                  http_timeout=25, wait=0)
+        return args, state / "BINDING.json", {**binding, **identity}
+
+    def test_failed_signed_bind_never_activates_binding(self):
+        args, path, _ = self.bind_fixture(rc=3)
+        self.assertEqual(client.run(args), 3)
+        self.assertFalse(path.exists())
+
+    def test_recovered_bind_refuses_conflicting_existing_binding(self):
+        args, path, expected = self.bind_fixture()
+        client.write_new(path, {**expected, "binding_id": "other"})
+        before = path.read_bytes()
+        with self.assertRaises(ValueError):
+            client.run(args)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_two_collectors_can_activate_same_signed_bind(self):
+        args, path, expected = self.bind_fixture()
+        original = client.reconcile
+        joined = threading.Barrier(2, timeout=10)
+        def reconcile(directory):
+            result = original(directory)
+            joined.wait()
+            return result
+        from concurrent.futures import ThreadPoolExecutor
+        with patch.object(client, "reconcile", side_effect=reconcile), ThreadPoolExecutor(2) as pool:
+            futures = [pool.submit(client.run, args) for _ in range(2)]
+            self.assertEqual([f.result(timeout=15) for f in futures], [0, 0])
+        self.assertEqual(client.read(path), expected)
+        self.assertFalse((self.remote / "queue").exists())
+
+    def test_signed_response_preserves_nested_boolean_types(self):
+        for index, success in enumerate((True, False), start=1):
+            queue_id = 13765 + index
+            self.request = self.root / str(queue_id)
+            self.request.mkdir()
+            self.archived(f"XDEV_QUEUED id={queue_id}\n", queue_id)
+            self.remote_result(queue_id, row={"status": "HTTP_RESPONSE",
+                               "response": {"status": "complete", "success": success}})
+            client.reconcile(self.request)
+            late = self.request / "late-result"
+            for name in ("RESPONSE.json", "TRANSPORT.json", "RAW_TRANSPORT.json"):
+                with self.subTest(success=success, name=name):
+                    path = late / name
+                    before = path.read_bytes()
+                    changed = json.loads(before)
+                    if name == "RAW_TRANSPORT.json":
+                        changed["returncode"] = False
+                    else:
+                        row = changed if name == "RESPONSE.json" else changed["rows"][0]
+                        row["response"]["success"] = int(success)
+                    path.write_text(json.dumps(changed), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        client.reconcile(self.request)
+                    self.assertEqual(client.read(path), changed)
+                    path.write_bytes(before)
+
+    def test_atomic_publication_rejects_existing_numeric_substitute(self):
+        path = self.root / "record.json"
+        client.write_new(path, {"values": [0, 1]})
+        before = path.read_bytes()
+        with self.assertRaises(ValueError):
+            client.publish_cache_record(path, {"values": [False, True]})
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_terminal_correlates_job_and_outcome_across_distinct_polls(self):
+        path = self.root / "jobs" / "job1" / "TERMINAL.json"
+        path.parent.mkdir(parents=True)
+        response = {"job_id": "job1", "status": "complete", "output": "old", "success": True}
+        def report(request_id, response):
+            row = {"status": "HTTP_RESPONSE", "request_id": request_id, "response": response}
+            return client.report(self.root, "result", {"returncode": 0, "rows": [row]}, "job1")
+        self.assertEqual(report("poll1", response), 0)
+        before = path.read_bytes()
+        self.assertEqual(report("poll2", response), 0)
+        for field, different in (("job_id", "job2"), ("output", "new"), ("success", 1)):
+            with self.subTest(field=field):
+                with self.assertRaises(ValueError):
+                    report("poll3", {**response, field: different})
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_original_queue_marker_survives_interrupted_receipt_encoding(self):
+        expected = self.remote_result()
+        def transport(*args, on_queued, **kwargs):
+            on_queued(13765)
+            self.fail("injected receipt interruption did not fire")
+        def interrupted(value, stream, **kwargs):
+            stream.write('{"job_id":')
+            stream.flush()
+            raise KeyboardInterrupt("interrupted during receipt encoding")
+        with patch.object(self.core, "run_ps", side_effect=transport) as submit:
+            with patch.object(client.json, "dump", side_effect=interrupted):
+                with self.assertRaises(KeyboardInterrupt):
+                    client.invoke(self.request, "# fixture", 1, 1)
+            self.assertFalse((self.request / "QUEUE.json").exists())
+            self.assertEqual(client.reconcile(self.request)["rows"], [expected])
+            submit.assert_called_once()
 
     def test_invoke_rejects_returned_id_disagreement(self):
         def transport(*args, on_queued=None, **kwargs):
