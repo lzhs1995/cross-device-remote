@@ -48,10 +48,12 @@ function Emit($o) {{ 'XDEV_JSON ' + ($o | ConvertTo-Json -Compress -Depth 6) }}
 """
 
 
-def run_ps(script: str, timeout: int = 300, wait: int | None = None, quiet: bool = False):
+def run_ps(script: str, timeout: int = 300, wait: int | None = None, quiet: bool = False, *, on_queued=None):
     """入队一段 PowerShell，等回执。返回 (rc, stdout, stderr, job_id)；等不到时 rc=124。"""
     b64 = base64.b64encode((PREAMBLE + script).encode("utf-8")).decode()
     i = wbagent.enqueue(b64, timeout)
+    if on_queued is not None:
+        on_queued(i)
     res = STATE / "results" / f"{i}.json"
     if not quiet:
         # 先记录原队列ID；观察中断后仍可核原次，不能另行入队。
@@ -60,15 +62,14 @@ def run_ps(script: str, timeout: int = 300, wait: int | None = None, quiet: bool
     end = time.monotonic() + (wait if wait is not None else timeout + 600)
     r = None
     while True:
-        try:
-            # 现役server可能刚创建文件而尚未写完；只重读原回执，不重提任务。
-            r = json.loads(res.read_text(encoding="utf-8"))
+        # 只接受原ID的完整签名回执；缺密钥/存储失败不能误报WAITING。
+        r = wbagent.read_result(i)
+        if r is not None:
             break
-        except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
-            remaining = end - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(0.5, remaining))
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.5, remaining))
     if r is None:
         if not quiet:
             print(f"XDEV_WAITING id={i} (later: xdev result {i})", file=sys.stderr)
