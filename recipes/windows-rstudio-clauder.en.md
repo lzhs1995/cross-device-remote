@@ -15,6 +15,14 @@ The `fanout-*` commands below are source candidates. Verify the selected checkou
 
 Do not transplant old startup scripts that extract fixed numbered statements from `claudeAddin()`. Separate starting RStudio from waiting for initialization; a desktop process must not be accidentally tied to a short command's timeout tree.
 
+## Running alongside an open project
+
+For independent models that can share an authorized RStudio session, bind it once and use `fanout-submit` with that same `--state`. Each admitted member runs in its own asynchronous R worker. One open GUI can serve several workers.
+
+If the job needs its own RStudio session while another project is open, record the existing GUI and R process IDs, creation times, project, profile and listener owners. In the Windows launch command, pass the existing absolute path of the new `.Rproj` to RStudio as one argument. For RStudio Desktop builds that support Electron's `--user-data-dir`, pass a fresh profile directory for that project. Give its ClaudeR session a distinct name and use a new local `--state` directory.
+
+After startup, match the new R PID, its GUI parent and their creation times to the new session's discovery and listener. Recheck the original project's identities and listeners. Bind the new session only after these checks agree. If the launch opened the project in the existing GUI or the listener belongs to a different R process, preserve both sessions and reconcile the original launch receipt before submitting work.
+
 ## 1. Inspect the actual session identity
 
 Read Windows discovery and process identity. Do not dump full discovery files, which may contain tokens.
