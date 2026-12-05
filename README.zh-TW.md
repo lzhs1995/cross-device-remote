@@ -1,12 +1,34 @@
-<p align="center"><img src="assets/logo.svg" alt="cross-device-remote：Mac 開發、Windows 執行、保留證據" width="100%"></p>
+<div align="center">
+
+<img src="assets/logo.svg" alt="cross-device-remote：Mac 開發、Windows 執行、保留證據" width="100%">
 
 # cross-device-remote · xdev
 
-[English](README.md) · **繁體中文**
+**讓 Mac 上的 agent 經私有網路在 Windows 電腦執行已授權工作，每項工作保留一個請求 ID，並取回經校驗的結果。**
+
+[![checks](https://github.com/lzhs1995/cross-device-remote/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lzhs1995/cross-device-remote/actions/workflows/ci.yml)
+[![License MIT](https://img.shields.io/badge/license-MIT-39744b)](LICENSE)
+![Mac controller · Windows worker](https://img.shields.io/badge/Mac_controller-Windows_worker-555)
+![Python 3.12 in CI](https://img.shields.io/badge/Python-3.12_in_CI-356484)
+
+[English](README.md) · 繁體中文
+
+[觀看示範](#demo) · [安裝](#安裝) · [執行路線](#執行路線) · [檢查](#開發與授權)
+
+</div>
 
 讓 Mac 上的 agent 在 Windows 電腦執行已授權工作，保留持久請求 ID，並取回經校驗的結果。`xdev` 提供統一 CLI，透過 Tailscale 等私有網路執行短 PowerShell、背景工作、檔案傳輸及 Windows RStudio／ClaudeR 工作流。
 
 Mac 負責開發與審查，Windows 執行原本安裝在那裡的軟體並保留資料。Windows 本機 agent 也能使用同一份 RStudio → R → MplusAutomation → Mplus 科學腳本；agent 所在機器改變，不應改變研究設計。
+
+<a id="demo"></a>
+
+## 示範
+
+<a href="https://youtu.be/6u7ZBgJi7BA"><img src="https://i.ytimg.com/vi/6u7ZBgJi7BA/maxresdefault.jpg" alt="30 秒概覽" width="400"></a> <a href="https://youtu.be/6mEuAU9DO8Y"><img src="https://i.ytimg.com/vi/6mEuAU9DO8Y/maxresdefault.jpg" alt="2 分鐘操作示範" width="400"></a>
+<br><sub>30 秒看懂 Mac 提交、Windows RStudio 計算（0:30）· 兩分鐘實作：提交、查詢與讀回（2:00）· English / 繁體中文字幕 · 合成資料</sub>
+
+觀看 [30 秒概覽](https://youtu.be/6u7ZBgJi7BA) 或跟著 [2 分鐘操作示範](https://youtu.be/6mEuAU9DO8Y)，從 Mac 提交 R 作業到 Windows RStudio，再取回以八筆合成讀數算出的兩組平均數。
 
 ## 套件內容
 
@@ -14,12 +36,12 @@ Mac 負責開發與審查，Windows 執行原本安裝在那裡的軟體並保�
 - 簽章控制訊息、固定請求 ID、遲到結果接回及檔案 SHA-256 校驗。
 - 綁定工作階段的 ClaudeR 入口，分開執行 execute、submit、poll 與 result。
 - 原始碼候選：具名任務獨立提交、RStudio 非同步 fanout 與聚合觀察，以及獨立 resource-key 控制通道。
-- 共用 `SKILL.md`，以及 Codex、Claude Code、Gemini、Antigravity 安裝連結；其他能執行命令的 agent 也可明確讀取同一 skill 並呼叫 CLI。
+- 共用 [SKILL.md](SKILL.md)、[AGENTS.md](AGENTS.md) 入口，以及 Codex、Claude Code、Gemini、Antigravity 安裝連結；其他能執行命令的 agent 也可明確讀取同一 skill 並呼叫 CLI。
 - 完整英文／繁體中文安裝、架構、恢復、驗收指南，可重用操作配方及原創 SVG 配圖。
 
 來源部署已經由 Windows RStudio／ClaudeR 與 MplusAutomation 執行真實科研批次。**首個公開套件仍需新機 Windows 驗收。** 安裝連結不代表每個 agent 都已自動載入；本機測試也不等於遠端科學驗收。詳見 [驗收契約](docs/validation.zh-TW.md)。
 
-本文並行功能是**本 checkout 的候選實作**，不代表已安裝客戶端可用，也不宣稱已通過四個真實 Mplus 程序同時運行或速度對照。命令與准入邊界見 [並行契約](docs/concurrency.md)。
+本文並行功能已於 2026-11-30 經 [#1](https://github.com/lzhs1995/cross-device-remote/pull/1) 合入 `main`，仍是**候選實作**：尚未在已安裝客戶端確認，`v0.1.0` release 也早於這些改動；也不宣稱已通過四個真實 Mplus 程序同時運行或速度對照。命令與准入邊界見 [並行契約](docs/concurrency.md)。
 
 ## 安裝
 
@@ -72,8 +94,6 @@ xdev run -c '[DateTime]::UtcNow.ToString("o")' --timeout 20
 
 指定 RStudio／ClaudeR 時，使用 [完整 RStudio 配方](recipes/windows-rstudio-clauder.md)，不能以成功的 Rscript 或直接 Mplus 代替。Windows 本機與 Mac 遠端工作流應使用同一份已批准科學腳本。
 
-觀看 [30 秒概覽](https://youtu.be/6u7ZBgJi7BA) 或跟著 [2 分鐘操作示範](https://youtu.be/6mEuAU9DO8Y)，從 Mac 提交 R 作業到 Windows RStudio，再取回以八筆合成讀數算出的兩組平均數。
-
 `wait`、`rscript` 與 `mplus --max` 限制 Mac 等待，不是 Windows 模型執行時間。科學 worker 必須自行遵守有限引擎預算；`run --timeout` 語義不同，可能終止該命令的程序樹。
 
 ## 架構
@@ -119,6 +139,6 @@ HMAC 驗證訊息但不加密。請使用私有 Tailscale 路徑，服務綁定�
 
 ## 開發與授權
 
-本機檢查執行 `python3 scripts/check.py`。使用 `scripts/selftest.sh` 前先閱讀：它會建立遠端合成工作與檔案。引擎測試必須有已批准窗口及有限預算。
+本機檢查執行 `python3 scripts/check.py`，結尾為 `XDEV_OFFLINE_CHECK_PASS`，不會真的提交佇列或呼叫 Mplus。CI 另跑 `python3 scripts/check_public.py --history`，掃描所有追蹤檔案及歷史 blob 中的私有位址與路徑。使用 `scripts/selftest.sh` 前先閱讀：它會建立遠端合成工作與檔案。引擎測試必須有已批准窗口及有限預算。
 
 原始碼與原創配圖採用本倉庫 [MIT 授權](LICENSE)；整合軟體各自保留授權與安裝要求。貢獻請保留 ID 與恢復語義、不攜帶私有部署資訊，並明確記錄驗收範圍。

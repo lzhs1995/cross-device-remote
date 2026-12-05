@@ -1,12 +1,34 @@
-<p align="center"><img src="assets/logo.svg" alt="cross-device-remote: develop on Mac, execute on Windows, keep the evidence" width="100%"></p>
+<div align="center">
+
+<img src="assets/logo.svg" alt="cross-device-remote: develop on Mac, execute on Windows, keep the evidence" width="100%">
 
 # cross-device-remote · xdev
 
-**English** · [繁體中文](README.zh-TW.md)
+**Let your Mac agent run authorized work on a Windows PC over a private network, keep one request ID per job, and bring back verified results.**
+
+[![checks](https://github.com/lzhs1995/cross-device-remote/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lzhs1995/cross-device-remote/actions/workflows/ci.yml)
+[![License MIT](https://img.shields.io/badge/license-MIT-39744b)](LICENSE)
+![Mac controller · Windows worker](https://img.shields.io/badge/Mac_controller-Windows_worker-555)
+![Python 3.12 in CI](https://img.shields.io/badge/Python-3.12_in_CI-356484)
+
+English · [繁體中文](README.zh-TW.md)
+
+[Watch the demo](#demo) · [Install](#install) · [Execution routes](#execution-routes) · [Checks](#development-and-license)
+
+</div>
 
 Use your Mac agent to run authorized work on a Windows computer, keep durable request IDs, and bring back verified results. `xdev` provides one CLI for short PowerShell commands, background tasks, file transfer and Windows RStudio/ClaudeR workflows over a private network such as Tailscale.
 
 Keep development and review on the Mac while Windows runs software and data that already live there. A Windows-local agent can use the same RStudio → R → MplusAutomation → Mplus scientific scripts; changing where the agent runs does not change the research design.
+
+<a id="demo"></a>
+
+## Demo
+
+<a href="https://youtu.be/6u7ZBgJi7BA"><img src="https://i.ytimg.com/vi/6u7ZBgJi7BA/maxresdefault.jpg" alt="30-second overview" width="400"></a> <a href="https://youtu.be/6mEuAU9DO8Y"><img src="https://i.ytimg.com/vi/6mEuAU9DO8Y/maxresdefault.jpg" alt="2-minute walkthrough" width="400"></a>
+<br><sub>30-second overview (0:30) · 2-minute walkthrough (2:00) · English / 繁體中文 captions · synthetic data</sub>
+
+Watch the [30-second overview](https://youtu.be/6u7ZBgJi7BA) or follow the [2-minute walkthrough](https://youtu.be/6mEuAU9DO8Y). The Mac submits an R job to Windows RStudio and retrieves the result: two group means calculated from eight synthetic readings.
 
 ## What is included
 
@@ -14,12 +36,12 @@ Keep development and review on the Mac while Windows runs software and data that
 - Signed control messages, stable request IDs, late-result recovery and file SHA-256 checks.
 - A session-bound ClaudeR entry with separate execute, submit, poll and result operations.
 - Source candidates for independent named-task submission, RStudio async fanout with aggregate observation, and a separate resource-key control channel.
-- A shared `SKILL.md` and install links for Codex, Claude Code, Gemini and Antigravity. Other command-capable agents can read the same skill and run the CLI explicitly.
+- A shared [SKILL.md](SKILL.md), an [AGENTS.md](AGENTS.md) entry and install links for Codex, Claude Code, Gemini and Antigravity. Other command-capable agents can read the same skill and run the CLI explicitly.
 - English and Traditional Chinese setup, architecture, recovery and validation guides; reusable operational recipes and original SVG artwork.
 
 The originating deployment has run real research batches through Windows RStudio/ClaudeR and MplusAutomation. **The first public package still needs fresh-machine Windows validation.** Installed links do not establish automatic loading by every agent, and local tests do not establish remote scientific acceptance. See the [validation contract](docs/validation.md).
 
-The concurrency changes described here are **candidates in this checkout**, not confirmation that an installed client supports them. No four-process Windows Mplus run or speed benchmark is claimed. See the [actual interfaces and admission limits](docs/concurrency.md).
+The concurrency changes described here were merged into `main` in [#1](https://github.com/lzhs1995/cross-device-remote/pull/1) on 2026-11-30 and are still **candidates**: they have not been confirmed on an installed client, and the `v0.1.0` release predates them. No four-process Windows Mplus run or speed benchmark is claimed. See the [actual interfaces and admission limits](docs/concurrency.md).
 
 ## Install
 
@@ -72,8 +94,6 @@ Keep the returned request ID. If the wait expires, use `xdev result ID`; do not 
 
 When RStudio/ClaudeR is required, use the [full RStudio recipe](recipes/windows-rstudio-clauder.en.md). Do not substitute a successful Rscript or direct Mplus run. The same approved scientific script belongs in both the local-Windows and Mac-remote workflow.
 
-Watch the [30-second overview](https://youtu.be/6u7ZBgJi7BA) or follow the [2-minute walkthrough](https://youtu.be/6mEuAU9DO8Y). The Mac submits an R job to Windows RStudio and retrieves the result: two group means calculated from eight synthetic readings.
-
 `wait`, `rscript` and `mplus --max` bound the Mac wait, not the Windows model runtime. A scientific worker must enforce its own finite engine budget. `run --timeout` has different semantics and can terminate its command process tree.
 
 ## Architecture
@@ -119,6 +139,6 @@ Additional Traditional Chinese recipes: [Rscript](recipes/windows-r.md), [direct
 
 ## Development and license
 
-Run `python3 scripts/check.py` for local checks. Read `scripts/selftest.sh` before using it: it is a connected check that creates remote synthetic tasks and files. Do not run engine tests without an approved window and finite budget.
+Run `python3 scripts/check.py` for local checks; it ends with `XDEV_OFFLINE_CHECK_PASS` and makes no real queue submissions or Mplus calls. CI also runs `python3 scripts/check_public.py --history`, which scans every tracked file and past blob for private addresses and paths. Read `scripts/selftest.sh` before using it: it is a connected check that creates remote synthetic tasks and files. Do not run engine tests without an approved window and finite budget.
 
 Source and original artwork use the repository's [MIT license](LICENSE). Integrated software retains its own license and installation requirements. Contributions should preserve IDs and recovery semantics, avoid private deployment details, and state the exact scope of validation.
