@@ -26,7 +26,7 @@ Mac 負責開發與審查，Windows 執行原本安裝在那裡的軟體並保�
 ## 示範
 
 <a href="https://youtu.be/6u7ZBgJi7BA"><img src="https://i.ytimg.com/vi/6u7ZBgJi7BA/maxresdefault.jpg" alt="30 秒概覽" width="400"></a> <a href="https://youtu.be/6mEuAU9DO8Y"><img src="https://i.ytimg.com/vi/6mEuAU9DO8Y/maxresdefault.jpg" alt="2 分鐘操作示範" width="400"></a>
-<br><sub>30 秒看懂 Mac 提交、Windows RStudio 計算（0:30）· 兩分鐘實作：提交、查詢與讀回（2:00）· English / 繁體中文字幕 · 合成資料</sub>
+<br><sub>30 秒看懂 Mac 提交、Windows RStudio 計算（0:30）· 兩分鐘實作：提交、查詢與讀回 Windows RStudio 作業（2:00）· English / 繁體中文字幕 · 合成資料</sub>
 
 觀看 [30 秒概覽](https://youtu.be/6u7ZBgJi7BA) 或跟著 [2 分鐘操作示範](https://youtu.be/6mEuAU9DO8Y)，從 Mac 提交 R 作業到 Windows RStudio，再取回以八筆合成讀數算出的兩組平均數。
 
@@ -136,6 +136,13 @@ HMAC 驗證訊息但不加密。請使用私有 Tailscale 路徑，服務綁定�
 其他繁體配方：[Rscript](recipes/windows-r.md)、[直接 Mplus](recipes/windows-mplus.md)、[MplusAutomation](recipes/windows-mplusautomation.md)、[PowerShell／WSL／共用佇列](recipes/windows-wsl-ops-lessons.md)、[遷移／磁碟／驗收](recipes/mac-restore-and-remote-acceptance-lessons.md)。
 
 候選細節：[並行契約](docs/concurrency.md)，含獨立 control server／state；[已授權單一窗口友好關閉](recipes/windows-owned-window-close.md)。
+
+## 相關專案
+
+- [multi-agent-collaboration](https://github.com/lzhs1995/multi-agent-collaboration)：macOS 終端裡 Codex 與 Claude Code 的證據綁定交接。
+- [agent-ops-skills-public](https://github.com/lzhs1995/agent-ops-skills-public)：百度網盤傳輸驗證與有界的本機磁碟維護。
+- [runtime-recovery-kit](https://github.com/lzhs1995/runtime-recovery-kit)：Agent 執行環境的合成恢復檢查與有界診斷。
+- [ccc](https://github.com/lzhs1995/ccc)：在同一個終端機裡接續停下的 Codex 或 Claude Code 工作階段。
 
 ## 開發與授權
 
