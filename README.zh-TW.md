@@ -43,6 +43,16 @@ Mac 負責開發與審查，Windows 執行原本安裝在那裡的軟體並保�
 
 本文並行功能已於 2026-11-30 經 [#1](https://github.com/lzhs1995/cross-device-remote/pull/1) 合入 `main`，仍是**候選實作**：尚未在已安裝客戶端確認，`v0.1.0` release 也早於這些改動；也不宣稱已通過四個真實 Mplus 程序同時運行或速度對照。命令與准入邊界見 [並行契約](docs/concurrency.md)。
 
+## 功能
+
+![三張影片裁圖依序呈現 Windows 上的 R 腳本、Mac 提交腳本，以及 Mac 取回的結果](assets/features.svg)
+
+1. **使用已綁定的 Windows RStudio 工作階段。** Windows 畫面中的 R 腳本為 A、B 兩組各建立四筆合成讀數。
+2. **從 Mac 提交已儲存的 R 腳本。** 控制器把腳本送到已綁定的工作階段。保留作業 ID 供後續查詢，並保留每次請求的 ID 以便取回回執。
+3. **等待逾時後取回原結果。** Mac 讀回同一作業已儲存的查詢結果。Windows 處理八筆讀數，兩組平均為 20 與 22，相差 2。
+
+*圖 1。* 已發布的影片分別擷取 Windows 和 Mac 視窗；片尾的 Windows 畫面重新開啟已完成作業的回執摘錄。錄製前後的安裝紀錄均指向 Mac 客戶端 `ce405a94`。截至 `4b97b5f`，ClaudeR 介接模組與核心輔助程式已有改動，CLI 啟動器、命令分派器與佇列服務的內容相同。這次示範涵蓋一條已配對的路線，全新 Windows 機器的驗收仍待完成。[操作示範](https://youtu.be/6mEuAU9DO8Y) · [錄製後的版本差異](https://github.com/lzhs1995/cross-device-remote/compare/ce405a94...4b97b5f)
+
 ## 安裝
 
 在 Mac 執行：
@@ -100,6 +110,10 @@ xdev run -c '[DateTime]::UtcNow.ToString("o")' --timeout 20
 
 ![執行與證據流程](assets/architecture.svg)
 
+![Mac 請求佇列、主動輪詢的 Windows worker，以及回到 Mac 的簽章結果](assets/request-lifecycle.svg)
+
+*圖 2。* Mac 配發佇列 ID。兩次網路交換均由 Windows worker 發起：先向 Mac 輪詢領取工作，完成後再送回簽章結果。Mac 依原佇列 ID 儲存結果。RStudio 作業另由 ClaudeR 介接模組記錄具名請求與佇列項目的對應關係。[Mac 佇列](scripts/wbagent.py) · [Windows worker](windows/wbagent-agent2.ps1) · [ClaudeR 介接模組](scripts/xdev_clauder.py)
+
 Windows 輪詢 Mac 領取簽章命令。RStudio 工作由 Windows 命令呼叫本機 loopback 上的 ClaudeR；RStudio 工作階段啟動非同步 R，再呼叫 MplusAutomation 與 Mplus。資料可留在 Windows，僅把選定結果帶回 Mac。
 
 傳輸、工作階段管理與科學驗收各有維護範圍：
@@ -139,10 +153,36 @@ HMAC 驗證訊息但不加密。請使用私有 Tailscale 路徑，服務綁定�
 
 ## 相關專案
 
+![圖 3. Tailscale 提供可選用的網路路徑，Windows 上的 R worker 可使用 MplusAutomation 執行模型。](assets/related-projects.svg)
+
+GitHub 資料核查於臺北時間 2026-12-09 02:36。GitHub 將本專案及下列儲存庫均標示為非 fork。
+
+### 外部專案
+
+| 專案 | 用途 | 星標 | GitHub SPDX | 預設分支與最近提交（UTC） |
+| --- | --- | ---: | --- | --- |
+| [tailscale/tailscale](https://github.com/tailscale/tailscale) | 可選用的網路路徑，連接 Mac 與 Windows 裝置。 [原始碼](https://github.com/tailscale/tailscale/blob/06ec9428ae5a92ad7270d2e09009d2dbe7b5b6f2/cmd/tailscale/cli/status.go#L95-L105) | 40,569 | BSD-3-Clause | main [2026-12-08 18:13:37](https://github.com/tailscale/tailscale/commit/06ec9428ae5a92ad7270d2e09009d2dbe7b5b6f2) |
+| [michaelhallquist/MplusAutomation](https://github.com/michaelhallquist/MplusAutomation) | 選用的 R 套件，由 Windows 上執行分析的 R 工作程序載入。 [原始碼](https://github.com/michaelhallquist/MplusAutomation/blob/20993fc59d00e258e67236e33e0835a702eef6d8/R/runModels.R#L253-L263) | 101 | 未標示 ([LGPL-3](https://github.com/michaelhallquist/MplusAutomation/blob/20993fc59d00e258e67236e33e0835a702eef6d8/DESCRIPTION#L21)) | master [2026-11-17 18:53:42](https://github.com/michaelhallquist/MplusAutomation/commit/20993fc59d00e258e67236e33e0835a702eef6d8) |
+
+**Tailscale。** 兩者都協助用戶端連到另一台裝置。Tailscale 提供私人網路並回報節點狀態。本專案可公布設定中指定的 tailnet 位址，再依作業識別碼提交工作並取回結果。 [位址設定](https://github.com/lzhs1995/cross-device-remote/blob/4b97b5f5c2cdf5bdb3a430cb8e046f08d7a5140f/scripts/wbagent.py#L430-L438)
+
+**MplusAutomation。** 兩者都支援批次處理 Mplus 工作。R 套件建立並執行模型、擷取估計結果；本專案則提交及追蹤 Windows 作業。只有使用此 R 套件的分析腳本才須載入它。 [Windows R 配方](https://github.com/lzhs1995/cross-device-remote/blob/4b97b5f5c2cdf5bdb3a430cb8e046f08d7a5140f/recipes/windows-mplusautomation.md#L35) · [套件授權](https://github.com/michaelhallquist/MplusAutomation/blob/20993fc59d00e258e67236e33e0835a702eef6d8/DESCRIPTION#L19-L21)
+
+本次文件更新未複製兩個外部專案的程式碼。
+
+### 同一維護者的相關專案
+
 - [multi-agent-collaboration](https://github.com/lzhs1995/multi-agent-collaboration)：macOS 終端裡 Codex 與 Claude Code 的證據綁定交接。
 - [agent-ops-skills-public](https://github.com/lzhs1995/agent-ops-skills-public)：百度網盤傳輸驗證與有界的本機磁碟維護。
 - [runtime-recovery-kit](https://github.com/lzhs1995/runtime-recovery-kit)：Agent 執行環境的合成恢復檢查與有界診斷。
 - [ccc](https://github.com/lzhs1995/ccc)：在同一個終端機裡接續停下的 Codex 或 Claude Code 工作階段。
+
+| 專案 | 原始碼 | 星標 | GitHub SPDX | 預設分支與最近提交（UTC） |
+| --- | --- | ---: | --- | --- |
+| multi-agent-collaboration | [原始碼](https://github.com/lzhs1995/multi-agent-collaboration/blob/992b4482785d07379706237338619053c01349d7/scripts/collaboration_profile.py#L40-L49) | 0 | MIT | main [2026-12-08 12:59:46](https://github.com/lzhs1995/multi-agent-collaboration/commit/992b4482785d07379706237338619053c01349d7) |
+| agent-ops-skills-public | [原始碼](https://github.com/lzhs1995/agent-ops-skills-public/blob/f80dd10d6fe0bec9664c2c44601f9c313c134e1d/agentops/netdisk.py#L526-L529) | 0 | 未標示 | main [2026-12-08 17:52:57](https://github.com/lzhs1995/agent-ops-skills-public/commit/f80dd10d6fe0bec9664c2c44601f9c313c134e1d) |
+| runtime-recovery-kit | [原始碼](https://github.com/lzhs1995/runtime-recovery-kit/blob/fa17276904a4544cd0408c6cd4416947632692ea/scripts/terminal_modes.sh#L1-L6) | 0 | 未標示 | main [2026-12-08 18:27:47](https://github.com/lzhs1995/runtime-recovery-kit/commit/fa17276904a4544cd0408c6cd4416947632692ea) |
+| ccc | [原始碼](https://github.com/lzhs1995/ccc/blob/719b3ca9f5be710c4f3ab915fda2f9a99b46352b/cmux_codex_watch.py#L4654-L4661) | 0 | MIT | main [2026-12-01 09:21:16](https://github.com/lzhs1995/ccc/commit/719b3ca9f5be710c4f3ab915fda2f9a99b46352b) |
 
 ## 開發與授權
 

@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="396" viewBox="0 0 1160 396" role="img" aria-labelledby="title desc">
+  <title id="title">Network and analysis tools for cross-device jobs</title>
+  <desc id="desc">Cross-device Remote manages job identifiers and returned results. A deployment can use a Tailscale address. An R worker can use MplusAutomation to run Mplus models.</desc>
+  <style>
+    text {font-family:Helvetica,Arial,sans-serif;fill:#213640}
+    .title {font-size:30px;font-weight:bold}
+    .name {font-size:24px;font-weight:bold}
+    .role {font-size:17px;font-weight:bold;fill:#295b58}
+    .detail {font-size:18px}
+  </style>
+  <rect width="1160" height="396" fill="white"/>
+  <text x="30" y="48" class="title">Network and analysis tools for remote jobs</text>
+  <rect x="30" y="83" width="345" height="165" rx="6" fill="#eef3f8" stroke="#9db6cd"/>
+  <text x="49" y="116" class="role">Optional network route</text>
+  <text x="49" y="151" class="name">Tailscale</text>
+  <text x="49" y="185" class="detail">Connects devices on a tailnet.</text>
+  <text x="49" y="213" class="detail">Its CLI can report peer status.</text>
+  <rect x="407" y="83" width="346" height="165" rx="6" fill="#edf5ef" stroke="#93b7a5"/>
+  <text x="426" y="116" class="role">This repository</text>
+  <text x="426" y="151" class="name">Cross-device Remote</text>
+  <text x="426" y="185" class="detail">Queues a job and records its ID.</text>
+  <text x="426" y="213" class="detail">Returns results to the caller.</text>
+  <rect x="785" y="83" width="345" height="165" rx="6" fill="#f4f0f7" stroke="#b5a0bf"/>
+  <text x="804" y="116" class="role">Optional Windows R workflow</text>
+  <text x="804" y="151" class="name">MplusAutomation</text>
+  <text x="804" y="185" class="detail">Runs Mplus models from R</text>
+  <text x="804" y="213" class="detail">and extracts their estimates.</text>
+  <line x1="30" x2="1130" y1="281" y2="281" stroke="#c4d5d7"/>
+  <text x="30" y="319" class="name">How the projects work together</text>
+  <text x="30" y="356" class="detail">A deployment can advertise a tailnet address. A submitted R job can load MplusAutomation inside its worker.</text>
+</svg>
