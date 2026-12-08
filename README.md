@@ -43,6 +43,16 @@ The originating deployment has run real research batches through Windows RStudio
 
 The concurrency changes described here were merged into `main` in [#1](https://github.com/lzhs1995/cross-device-remote/pull/1) on 2026-11-30 and are still **candidates**: they have not been confirmed on an installed client, and the `v0.1.0` release predates them. No four-process Windows Mplus run or speed benchmark is claimed. See the [actual interfaces and admission limits](docs/concurrency.md).
 
+## Features
+
+![Three video frame crops showing the Windows R script, submission from the Mac, and the result recovered on the Mac](assets/features.svg)
+
+1. **Use an existing Windows RStudio session.** The script visible on Windows defines four synthetic readings for group A and four for group B.
+2. **Submit a saved R script from the Mac.** The controller sends the script to the bound session. Keep the job ID for polling and each request ID for retrieving its receipt.
+3. **Recover the original result after a timeout.** The Mac reads the saved poll result for the same job. Windows processed eight readings and returned means of 20 and 22, a difference of 2.
+
+*Figure 1.* The published demo uses separate captures of the Windows and Mac windows. The final Windows view in the film reopens an excerpt from the completed job. The installation records identify Mac client `ce405a94` during filming. By `4b97b5f`, the ClaudeR adapter and core helper had changed, while the CLI launcher, dispatcher and queue server were unchanged. The film documents one configured route. Fresh-machine Windows validation remains open. [Walkthrough](https://youtu.be/6mEuAU9DO8Y) · [Changes since filming](https://github.com/lzhs1995/cross-device-remote/compare/ce405a94...4b97b5f)
+
 ## Install
 
 On the Mac:
@@ -100,6 +110,10 @@ When RStudio/ClaudeR is required, use the [full RStudio recipe](recipes/windows-
 
 ![Execution and evidence flow](assets/architecture.svg)
 
+![Mac request queue, Windows worker polling for work, and the signed result returning to the Mac](assets/request-lifecycle.svg)
+
+*Figure 2.* The Mac assigns a queue ID. The Windows worker initiates both network exchanges: it polls the Mac for work and posts a signed result after execution. The Mac stores that result under the original queue ID. For RStudio jobs, the ClaudeR adapter also records the binding between the named request and its queue entry. [Mac queue](scripts/wbagent.py) · [Windows worker](windows/wbagent-agent2.ps1) · [ClaudeR adapter](scripts/xdev_clauder.py)
+
 Windows polls the Mac for signed commands. For RStudio work, the Windows command calls ClaudeR on Windows loopback; the RStudio session launches asynchronous R work, which invokes MplusAutomation and Mplus. Data can stay on Windows while selected results return to the Mac.
 
 Transport, session management and scientific acceptance have different owners:
@@ -139,10 +153,36 @@ Additional Traditional Chinese recipes: [Rscript](recipes/windows-r.md), [direct
 
 ## Related projects
 
+![Figure 3. Tailscale supplies an optional network route. An R worker can use MplusAutomation to run models.](assets/related-projects.svg)
+
+GitHub metadata checked on 2026-12-09 at 02:36 Taipei time. GitHub marks this project and all repositories below as non-forks.
+
+### External projects
+
+| Project | Role | Stars | GitHub SPDX | Default branch and latest commit (UTC) |
+| --- | --- | ---: | --- | --- |
+| [tailscale/tailscale](https://github.com/tailscale/tailscale) | Optional network route between the Mac and Windows devices. [Source](https://github.com/tailscale/tailscale/blob/06ec9428ae5a92ad7270d2e09009d2dbe7b5b6f2/cmd/tailscale/cli/status.go#L95-L105) | 40,569 | BSD-3-Clause | main [2026-12-08 18:13:37](https://github.com/tailscale/tailscale/commit/06ec9428ae5a92ad7270d2e09009d2dbe7b5b6f2) |
+| [michaelhallquist/MplusAutomation](https://github.com/michaelhallquist/MplusAutomation) | Optional R package loaded inside a Windows analysis worker. [Source](https://github.com/michaelhallquist/MplusAutomation/blob/20993fc59d00e258e67236e33e0835a702eef6d8/R/runModels.R#L253-L263) | 101 | Unspecified ([LGPL-3](https://github.com/michaelhallquist/MplusAutomation/blob/20993fc59d00e258e67236e33e0835a702eef6d8/DESCRIPTION#L21)) | master [2026-11-17 18:53:42](https://github.com/michaelhallquist/MplusAutomation/commit/20993fc59d00e258e67236e33e0835a702eef6d8) |
+
+**Tailscale.** Both projects help a caller reach another device. Tailscale provides the private network and reports peer status. Cross-device Remote can advertise a configured tailnet address, then manages job IDs and returned results. [Address setting](https://github.com/lzhs1995/cross-device-remote/blob/4b97b5f5c2cdf5bdb3a430cb8e046f08d7a5140f/scripts/wbagent.py#L430-L438)
+
+**MplusAutomation.** Both projects support batches of Mplus work. The R package creates and runs models and extracts their results. Cross-device Remote submits and tracks Windows jobs. Only an analysis script using this R package needs to load it. [Windows R recipe](https://github.com/lzhs1995/cross-device-remote/blob/4b97b5f5c2cdf5bdb3a430cb8e046f08d7a5140f/recipes/windows-mplusautomation.md#L35) · [Package license](https://github.com/michaelhallquist/MplusAutomation/blob/20993fc59d00e258e67236e33e0835a702eef6d8/DESCRIPTION#L19-L21)
+
+These docs use no code from either external project.
+
+### Projects from the same maintainer
+
 - [multi-agent-collaboration](https://github.com/lzhs1995/multi-agent-collaboration): evidence-bound handoffs between Codex and Claude Code in macOS terminals.
 - [agent-ops-skills-public](https://github.com/lzhs1995/agent-ops-skills-public): verified Baidu Netdisk transfers and bounded local disk maintenance.
 - [runtime-recovery-kit](https://github.com/lzhs1995/runtime-recovery-kit): synthetic recovery checks and bounded diagnostics for agent runtimes.
 - [ccc](https://github.com/lzhs1995/ccc): continues stalled Codex or Claude Code sessions in the same terminal.
+
+| Project | Source | Stars | GitHub SPDX | Default branch and latest commit (UTC) |
+| --- | --- | ---: | --- | --- |
+| multi-agent-collaboration | [Source](https://github.com/lzhs1995/multi-agent-collaboration/blob/992b4482785d07379706237338619053c01349d7/scripts/collaboration_profile.py#L40-L49) | 0 | MIT | main [2026-12-08 12:59:46](https://github.com/lzhs1995/multi-agent-collaboration/commit/992b4482785d07379706237338619053c01349d7) |
+| agent-ops-skills-public | [Source](https://github.com/lzhs1995/agent-ops-skills-public/blob/f80dd10d6fe0bec9664c2c44601f9c313c134e1d/agentops/netdisk.py#L526-L529) | 0 | Unspecified | main [2026-12-08 17:52:57](https://github.com/lzhs1995/agent-ops-skills-public/commit/f80dd10d6fe0bec9664c2c44601f9c313c134e1d) |
+| runtime-recovery-kit | [Source](https://github.com/lzhs1995/runtime-recovery-kit/blob/fa17276904a4544cd0408c6cd4416947632692ea/scripts/terminal_modes.sh#L1-L6) | 0 | Unspecified | main [2026-12-08 18:27:47](https://github.com/lzhs1995/runtime-recovery-kit/commit/fa17276904a4544cd0408c6cd4416947632692ea) |
+| ccc | [Source](https://github.com/lzhs1995/ccc/blob/719b3ca9f5be710c4f3ab915fda2f9a99b46352b/cmux_codex_watch.py#L4654-L4661) | 0 | MIT | main [2026-12-01 09:21:16](https://github.com/lzhs1995/ccc/commit/719b3ca9f5be710c4f3ab915fda2f9a99b46352b) |
 
 ## Development and license
 

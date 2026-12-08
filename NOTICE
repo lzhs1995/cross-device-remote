@@ -1,0 +1,12 @@
+cross-device-remote
+Copyright (c) 2026 lzhs1995 and contributors. See LICENSE.
+
+Figure 1 uses crops of Mac Terminal and Windows RStudio windows from the
+project's published demonstrations. The readings are synthetic.
+Overview: https://youtu.be/6u7ZBgJi7BA
+Walkthrough: https://youtu.be/6mEuAU9DO8Y
+
+Figures 2 and 3 are original diagrams. Tailscale (BSD-3-Clause) and
+MplusAutomation (LGPL-3 in the package DESCRIPTION) are identified for
+their roles in the documented workflows. Their source code and logos
+are not reproduced in these figures.

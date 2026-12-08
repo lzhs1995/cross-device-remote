@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="833" viewBox="0 0 1200 833" role="img" aria-labelledby="title desc">
+  <title id="title">One request from Mac queue to Windows result</title>
+  <desc id="desc">Repository software is grouped above the external host dependencies. The Windows worker polls the Mac over a trusted private network, receives a signed request and submits a signed result. The Mac validates and retains the result under its original queue ID. Named ClaudeR requests also keep an application response cache.</desc>
+  <defs><marker id="tip" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L10 5L0 10Z" fill="#3d5864"/></marker></defs>
+  <style>
+    text{font-family:Arial,Helvetica,sans-serif;fill:#173441}
+    .title{font-size:35px;font-weight:700}.sub{font-size:20px;fill:#405a65}
+    .head{font-size:22px;font-weight:700}.label{font-size:19px;font-weight:700}
+    .p{font-size:18px}.file{font:17px Menlo,monospace;fill:#375664}.edge{font-size:16px;font-weight:700}
+    .mac{fill:#e5f1f6;stroke:#8badbd}.win{fill:#e4f2ea;stroke:#91b7a3}
+    .external{fill:#f8f1e5;stroke:#c1ae8a}
+    .call,.reply{fill:none;stroke:#3d5864;stroke-width:2.2;marker-end:url(#tip)}.reply{stroke-dasharray:6 5}
+  </style>
+  <rect width="1200" height="833" fill="#f6f8f8"/>
+  <text x="32" y="53" class="title">One request from Mac queue to Windows result</text>
+  <text x="33" y="88" class="sub">The Windows worker initiates both network exchanges. The Mac retains the result under the original queue ID.</text>
+
+  <rect x="25" y="116" width="1150" height="433" rx="7" fill="#fff" stroke="#b4c7ca"/>
+  <text x="46" y="152" class="head">Repository software</text>
+  <rect x="45" y="175" width="416" height="227" rx="5" class="mac"/>
+  <text x="64" y="209" class="head">Mac controller</text>
+  <text x="64" y="239" class="file">xdev + wbagent.py</text>
+  <text x="64" y="286" class="p">Place the signed request in the queue.</text>
+  <text x="64" y="316" class="p">Verify the returned signature and request ID.</text>
+  <text x="64" y="346" class="p">Keep the first result and retain conflicts</text>
+  <text x="64" y="371" class="p">separately for review.</text>
+
+  <rect x="738" y="175" width="416" height="227" rx="5" class="win"/>
+  <text x="757" y="209" class="head">Windows worker</text>
+  <text x="757" y="239" class="file">wbagent-agent2.ps1</text>
+  <text x="757" y="286" class="p">Poll for work and check the signed request.</text>
+  <text x="757" y="316" class="p">Claim its ID before starting the job.</text>
+  <text x="757" y="346" class="p">Save the result locally and submit it</text>
+  <text x="757" y="371" class="p">from the worker outbox.</text>
+
+  <text x="600" y="214" text-anchor="middle" class="edge">Poll for the next request</text>
+  <path class="call" d="M737 228H463"/>
+  <text x="600" y="288" text-anchor="middle" class="edge">Signed request in the reply</text>
+  <path class="reply" d="M462 302H736"/>
+  <text x="600" y="361" text-anchor="middle" class="edge">Submit signed result</text>
+  <path class="reply" d="M737 375H463"/>
+
+  <path class="reply" d="M244 403V433"/>
+  <rect x="45" y="435" width="634" height="89" rx="5" class="mac"/>
+  <text x="64" y="471" class="label">Mac cache for named ClaudeR requests</text>
+  <text x="64" y="503" class="p">xdev_clauder.py links the queue ID, raw receipt and response.</text>
+  <path class="call" d="M1012 403V596"/>
+  <text x="1022" y="483" class="edge">Use the selected</text>
+  <text x="1022" y="506" class="edge">Windows route</text>
+
+  <text x="46" y="588" class="head">External network and Windows host</text>
+  <rect x="45" y="605" width="416" height="144" rx="5" class="external"/>
+  <text x="64" y="642" class="label">Trusted private network</text>
+  <text x="64" y="678" class="p">Tailscale or another private transport</text>
+  <text x="64" y="705" class="p">connects the two hosts.</text>
+
+  <rect x="488" y="605" width="666" height="144" rx="5" class="external"/>
+  <text x="507" y="642" class="label">Installed Windows software and local data</text>
+  <text x="507" y="674" class="p">RStudio/ClaudeR routes R work to MplusAutomation and Mplus.</text>
+  <text x="507" y="702" class="p">Direct Mplus is a separate route. When Stata shares the host,</text>
+  <text x="507" y="730" class="p">each mutable Stata session has its own execution order.</text>
+  <path class="call" d="M46 797H100"/><text x="112" y="803" class="p">Request or call</text>
+  <path class="reply" d="M300 797H354"/><text x="366" y="803" class="p">Returned request, result or receipt</text>
+</svg>
