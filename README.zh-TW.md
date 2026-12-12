@@ -13,7 +13,7 @@
 
 [English](README.md) · 繁體中文
 
-[觀看示範](#demo) · [安裝](#安裝) · [執行路線](#執行路線) · [檢查](#開發與授權)
+[觀看示範](#demo) · [安裝](#安裝) · [執行路線](#執行路線) · [更新紀錄](#更新紀錄) · [引用](#引用) · [Star 歷史](#star-歷史) · [檢查](#開發與授權)
 
 </div>
 
@@ -183,6 +183,41 @@ GitHub 資料核查於臺北時間 2026-12-09 02:36。GitHub 將本專案及下�
 | agent-ops-skills-public | [原始碼](https://github.com/lzhs1995/agent-ops-skills-public/blob/f80dd10d6fe0bec9664c2c44601f9c313c134e1d/agentops/netdisk.py#L526-L529) | 0 | 未標示 | main [2026-12-08 17:52:57](https://github.com/lzhs1995/agent-ops-skills-public/commit/f80dd10d6fe0bec9664c2c44601f9c313c134e1d) |
 | runtime-recovery-kit | [原始碼](https://github.com/lzhs1995/runtime-recovery-kit/blob/fa17276904a4544cd0408c6cd4416947632692ea/scripts/terminal_modes.sh#L1-L6) | 0 | 未標示 | main [2026-12-08 18:27:47](https://github.com/lzhs1995/runtime-recovery-kit/commit/fa17276904a4544cd0408c6cd4416947632692ea) |
 | ccc | [原始碼](https://github.com/lzhs1995/ccc/blob/719b3ca9f5be710c4f3ab915fda2f9a99b46352b/cmux_codex_watch.py#L4654-L4661) | 0 | MIT | main [2026-12-01 09:21:16](https://github.com/lzhs1995/ccc/commit/719b3ca9f5be710c4f3ab915fda2f9a99b46352b) |
+
+## 更新紀錄
+
+| 版本 | 改動 | 發布日期 |
+| --- | --- | --- |
+| main | 可續跑的作業、RStudio 分派與並行 Mplus 批次（[#1](https://github.com/lzhs1995/cross-device-remote/pull/1)）；獨立的 ClaudeR 呼叫端可同時等待，並核驗恢復的回執（[#2](https://github.com/lzhs1995/cross-device-remote/pull/2)）。 | 未發布 |
+| [0.1.0](https://github.com/lzhs1995/cross-device-remote/releases/tag/v0.1.0) | 首個公開版本，包含 Mac 控制器、Windows PowerShell 工作程序、安裝腳本、持久作業識別碼與結果驗證。 | 2026-11-10 |
+
+完整紀錄見 [CHANGELOG.md](CHANGELOG.md) 與 [Releases](https://github.com/lzhs1995/cross-device-remote/releases)。
+
+## 引用
+
+如果 cross-device-remote 對已發表的研究有幫助，請引用：
+
+```text
+Lu, R. (2026). cross-device-remote (Version 0.1.0) [Computer software]. https://github.com/lzhs1995/cross-device-remote
+```
+
+```bibtex
+@software{Lu_cross-device-remote_2026,
+author = {Lu, Ruipeng},
+license = {MIT},
+month = nov,
+title = {{cross-device-remote}},
+url = {https://github.com/lzhs1995/cross-device-remote},
+version = {0.1.0},
+year = {2026}
+}
+```
+
+GitHub 儲存庫側欄的「Cite this repository」按鈕會根據 [CITATION.cff](CITATION.cff) 給出相同的 APA 與 BibTeX 條目。
+
+## Star 歷史
+
+[![Star History Chart](https://api.star-history.com/svg?repos=lzhs1995/cross-device-remote&type=Date)](https://star-history.com/#lzhs1995/cross-device-remote&Date)
 
 ## 開發與授權
 
