@@ -13,7 +13,7 @@
 
 English · [繁體中文](README.zh-TW.md)
 
-[Watch the demo](#demo) · [Install](#install) · [Execution routes](#execution-routes) · [Checks](#development-and-license)
+[Watch the demo](#demo) · [Install](#install) · [Execution routes](#execution-routes) · [Changelog](#changelog) · [Citation](#citation) · [Star History](#star-history) · [Checks](#development-and-license)
 
 </div>
 
@@ -183,6 +183,41 @@ These docs use no code from either external project.
 | agent-ops-skills-public | [Source](https://github.com/lzhs1995/agent-ops-skills-public/blob/f80dd10d6fe0bec9664c2c44601f9c313c134e1d/agentops/netdisk.py#L526-L529) | 0 | Unspecified | main [2026-12-08 17:52:57](https://github.com/lzhs1995/agent-ops-skills-public/commit/f80dd10d6fe0bec9664c2c44601f9c313c134e1d) |
 | runtime-recovery-kit | [Source](https://github.com/lzhs1995/runtime-recovery-kit/blob/fa17276904a4544cd0408c6cd4416947632692ea/scripts/terminal_modes.sh#L1-L6) | 0 | Unspecified | main [2026-12-08 18:27:47](https://github.com/lzhs1995/runtime-recovery-kit/commit/fa17276904a4544cd0408c6cd4416947632692ea) |
 | ccc | [Source](https://github.com/lzhs1995/ccc/blob/719b3ca9f5be710c4f3ab915fda2f9a99b46352b/cmux_codex_watch.py#L4654-L4661) | 0 | MIT | main [2026-12-01 09:21:16](https://github.com/lzhs1995/ccc/commit/719b3ca9f5be710c4f3ab915fda2f9a99b46352b) |
+
+## Changelog
+
+| Version | Changes | Release Date |
+| --- | --- | --- |
+| main | Resumable tasks, RStudio fanout and concurrent Mplus batches ([#1](https://github.com/lzhs1995/cross-device-remote/pull/1)); independent ClaudeR callers can wait concurrently, and recovered receipts are verified ([#2](https://github.com/lzhs1995/cross-device-remote/pull/2)). | Unreleased |
+| [0.1.0](https://github.com/lzhs1995/cross-device-remote/releases/tag/v0.1.0) | First public release with the Mac controller, Windows PowerShell worker, fresh-install scripts, durable request IDs and verified results. | 2026-11-10 |
+
+Full history: [CHANGELOG.md](CHANGELOG.md) and [Releases](https://github.com/lzhs1995/cross-device-remote/releases).
+
+## Citation
+
+If cross-device-remote contributes to published work, please cite it:
+
+```text
+Lu, R. (2026). cross-device-remote (Version 0.1.0) [Computer software]. https://github.com/lzhs1995/cross-device-remote
+```
+
+```bibtex
+@software{Lu_cross-device-remote_2026,
+author = {Lu, Ruipeng},
+license = {MIT},
+month = nov,
+title = {{cross-device-remote}},
+url = {https://github.com/lzhs1995/cross-device-remote},
+version = {0.1.0},
+year = {2026}
+}
+```
+
+GitHub's "Cite this repository" button in the sidebar produces the same APA and BibTeX entries from [CITATION.cff](CITATION.cff).
+
+## Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=lzhs1995/cross-device-remote&type=Date)](https://star-history.com/#lzhs1995/cross-device-remote&Date)
 
 ## Development and license
 

@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "cross-device-remote"
+abstract: "Use your Mac agent to run authorized work on a Windows computer, keep durable request IDs, and bring back verified results. `xdev` provides one CLI for short PowerShell commands, background tasks, file transfer and Windows RStudio/ClaudeR workflows over a private network such as Tailscale."
+authors:
+  - family-names: Lu
+    given-names: Ruipeng
+    affiliation: "Renmin University of China"
+repository-code: "https://github.com/lzhs1995/cross-device-remote"
+url: "https://github.com/lzhs1995/cross-device-remote"
+license: MIT
+version: 0.1.0
+date-released: 2026-11-10
