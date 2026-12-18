@@ -63,14 +63,14 @@ Windows 可以同時跑多個 Mplus，xdev 不把它們排成一個一個跑。�
 
 ## Execution contract / 執行契約
 
-1. **Verify each layer.** A fresh poll and command receipt establish command transport. RStudio needs real discovery/PID/birth/parent/listener identity; a model needs its own terminal evidence. Old `running` IDs and `ping` do not establish current execution.
+1. **Verify each layer.** A fresh poll and command receipt establish command transport. When `xdev health` reports `SERVER_DOWN` or `AGENT_STALE`, check `tailscale status` and the `rendezvous:` line from `server.log` before attributing staleness to Windows offline; self-heal dead local loopback proxies with `xdev serve` or `xdev serve --restart-stale-rendezvous` under an active proxy instead of enqueuing blind probes. RStudio needs real discovery/PID/birth/parent/listener identity; a model needs its own terminal evidence. Old `running` IDs and `ping` do not establish current execution.
 2. **Submit once, reconcile by ID.** On timeout or UNKNOWN, use the original request/job. Do not reset cursors, delete claims, replay completed members, or treat unknown runtime as zero. Crash-proof exactly-once behavior is not guaranteed.
 3. **Keep the shared queue short.** Long work uses a named detached task or approved asynchronous RStudio worker. `--max` is a wait limit, not an engine cap. The domain worker owns finite model budgets and shared-window rules.
 4. **Submit independent members before waiting.** Prepare code before the Windows grant. Launch approved independent R async workers, then observe them together; do not wait for one model to finish before submitting the next. Fanout capacity is `BATCH_ONLY`, not atomic host admission. Reuse the host owner's `HostReservations` for RAM bytes, commit headroom, all process/thread budgets and per-volume growth. Preserve original caps, `apim_v2` cap-1/cap-2 and foreground-only contracts.
 5. **Collect deliberately.** `pull-dir`, `rscript` and `mplus` collect the whole chosen directory, including input copies. For restricted data, create a result-only export and check its exact file set and hashes. Check receiver disk margin first.
 6. **Preserve ownership and evidence.** Do not stop other sessions or modify a shared runtime merely because the channel is stale. Keep original failures, budgets and output. Use existing authority for maintenance; HMAC is not encryption, so use a trusted private path.
 
-1. **分層核驗：** 新鮮輪詢與命令回執只證明傳輸；RStudio 需真實身分，模型需原終態。舊 `running` 與 ping 不代表正在執行。
+1. **分層核驗：** 新鮮輪詢與命令回執只證明傳輸；遇到 `SERVER_DOWN` 或 `AGENT_STALE` 時必先同查 `tailscale status` 與 `xdev health` 的 `rendezvous:` 狀態，若屬本機過期代理拒絕連線，應在有效代理下以 `xdev serve` 或 `xdev serve --restart-stale-rendezvous` 自癒，嚴禁未核 `server.log` 即誤報 Windows 離線或盲壓新探針。RStudio 需真實身分，模型需原終態。舊 `running` 與 ping 不代表正在執行。
 2. **一次提交、原 ID 接回：** 超時或 UNKNOWN 沿原 request／job；不清 cursor、不刪 claim、不重跑已完成成員、不把未知耗時計零；不宣稱所有故障都恰好一次。
 3. **共用佇列保持短小：** 長工作用具名背景工作或已批准非同步 RStudio；`--max` 不是引擎 cap，領域 worker 管理預算與窗口。
 4. **先提交獨立成員再等待：** 獲窗前準備好，依准入啟動獨立非同步 R worker，再聚合觀察。fanout 只管 `BATCH_ONLY`，主機 RAM bytes、commit 餘量、所有程序／執行緒及各卷成長預算由共用 `HostReservations` 准入。保留原 cap、`apim_v2` cap-1／cap-2 及僅前景契約。

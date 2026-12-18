@@ -7,11 +7,16 @@ import calendar
 import math
 import os
 import re
+import signal
+import socket
 import subprocess
 import sys
 import time
+import urllib.parse
 
 from xdev_core import CFG, HERE, STATE
+
+DEFAULT_NO_PROXY = ("127.0.0.1", "localhost", "::1", "100.64.0.0/10")
 
 
 class ProcessUnverified(RuntimeError):
@@ -48,13 +53,52 @@ def _serve_window():
     return None
 
 
-def health() -> int:
-    process_error = None
-    try:
-        pids = _server_pids()
-    except ProcessUnverified as exc:
-        pids, process_error = [], str(exc)
-    win = _serve_window()
+def _last_rendezvous(log_text: str):
+    """返回当前或最近一次会话中的最新 RENDEZVOUS 状态 (rc, detail)；无记录返回 None。"""
+    for ln in reversed(log_text.splitlines()):
+        m = re.search(r" RENDEZVOUS (\S+) ts=(\d+) rc=(-?\d+)(?:\s+(.*))?$", ln)
+        if m:
+            return int(m.group(3)), (m.group(4) or "").strip()
+        if " SERVE " in ln:
+            break
+    return None
+
+
+def _merge_no_proxy(env: dict) -> dict:
+    """保留用户既有排除项，并确保本机回环与 Tailscale 网段不绕行 HTTP 代理。"""
+    merged = dict(env)
+    raw = merged.get("NO_PROXY") or merged.get("no_proxy") or ""
+    items = [x.strip() for x in raw.split(",") if x.strip()]
+    seen = {x.lower() for x in items}
+    for entry in DEFAULT_NO_PROXY:
+        if entry.lower() not in seen:
+            items.append(entry)
+            seen.add(entry.lower())
+    val = ",".join(items)
+    merged["NO_PROXY"] = val
+    merged["no_proxy"] = val
+    return merged
+
+
+def _check_local_proxy_reachable(env: dict):
+    """若 HTTP(S)_PROXY 指向本机回环端口但已拒绝连接，拒绝把失效代理固化进后台守护进程。"""
+    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        val = (env.get(key) or "").strip()
+        if not val:
+            continue
+        parsed = urllib.parse.urlparse(val if "://" in val else f"http://{val}")
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+        if host in ("127.0.0.1", "localhost", "::1") and port:
+            try:
+                with socket.create_connection((host, port), timeout=0.5):
+                    pass
+            except OSError as exc:
+                return f"{key}={val} ({exc})"
+    return None
+
+
+def _poll_age():
     seen = (STATE / "last_seen").read_text().split() if (STATE / "last_seen").exists() else []
     try:
         age = time.time() - float(seen[0])
@@ -62,6 +106,17 @@ def health() -> int:
             age = None
     except (ValueError, IndexError):
         age = None
+    return seen, age
+
+
+def health() -> int:
+    process_error = None
+    try:
+        pids = _server_pids()
+    except ProcessUnverified as exc:
+        pids, process_error = [], str(exc)
+    win = _serve_window()
+    seen, age = _poll_age()
     try:
         cursor = int(next(s.split("=", 1)[1] for s in seen if s.startswith("after=")))
     except (ValueError, StopIteration):
@@ -73,6 +128,7 @@ def health() -> int:
     pending = sorted(int(p.stem) for p in (STATE / "queue").glob("*.json") if int(p.stem) not in done)
     log = (STATE / "server.log").read_text(encoding="utf-8", errors="replace") if (STATE / "server.log").exists() else ""
     dispatched = {int(x) for x in re.findall(r"DISPATCH id=(\d+)", log)}
+    rv = _last_rendezvous(log)
     # cursor 之前的缺回执保留 UNKNOWN，不能误当成当前还在跑的任务。
     active_reported = sorted(i for i in pending if i in inflight)
     historical = sorted(i for i in pending if cursor is not None and i <= cursor and i not in inflight)
@@ -82,6 +138,12 @@ def health() -> int:
           + (f", TTL left {int((win[0] + win[1] - time.time()) / 60)} min" if pids and win else ""))
     print(f"agent    : last poll {int(age)} s ago from {peer}" if age is not None else "agent    : no valid poll timestamp")
     print(f"queue    : dispatched_unconfirmed {unconfirmed or '-'}, waiting {waiting or '-'}, historical_unknown {historical or '-'}")
+    if rv is not None:
+        if rv[0] == 0:
+            print("rendezvous: ok (rc=0)")
+        else:
+            detail = rv[1] or "see server.log"
+            print(f"rendezvous: FAILED rc={rv[0]} ({detail} — check local HTTPS_PROXY and tailscale status; self-heal xdev serve instead of misreporting Windows offline)")
     if active_reported:
         print(f"inflight : reported_unconfirmed {active_reported} (poll report; not process liveness proof)")
     if process_error:
@@ -97,15 +159,12 @@ def health() -> int:
     return 0
 
 
-def serve() -> int:
+def serve(restart_stale_rendezvous: bool = False) -> int:
     try:
         pids = _server_pids()
     except ProcessUnverified as exc:
         print(f"XDEV_SERVE_REFUSED process_unverified ({exc}); preserve the existing service")
         return 3
-    if pids:
-        print("XDEV_SERVE already running")
-        return health()
     if (STATE / "STOP").exists():
         print(f"XDEV_SERVE_REFUSED {STATE / 'STOP'} exists (someone asked the server to stop); remove it on purpose first")
         return 2
@@ -113,7 +172,35 @@ def serve() -> int:
     if not args:
         print("XDEV_SERVE_REFUSED config has no serve_args")
         return 2
-    env = dict(os.environ, WBAGENT_STATE=str(STATE))
+    if pids:
+        log = (STATE / "server.log").read_text(encoding="utf-8", errors="replace") if (STATE / "server.log").exists() else ""
+        _, age = _poll_age()
+        rv = _last_rendezvous(log)
+        if not (restart_stale_rendezvous and (age is None or age > 90) and rv is not None and rv[0] != 0):
+            print("XDEV_SERVE already running")
+            return health()
+        dead_proxy = _check_local_proxy_reachable(os.environ)
+        if dead_proxy:
+            print(f"XDEV_SERVE_REFUSED dead local proxy ({dead_proxy}); refresh HTTP_PROXY/HTTPS_PROXY before restarting")
+            return 2
+        for pid in pids:
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+            except OSError:
+                pass
+        for _ in range(10):
+            time.sleep(0.3)
+            if not _server_pids():
+                break
+        if _server_pids():
+            print("XDEV_SERVE_REFUSED existing stale-rendezvous server did not exit cleanly; inspect manually")
+            return 3
+    else:
+        dead_proxy = _check_local_proxy_reachable(os.environ)
+        if dead_proxy:
+            print(f"XDEV_SERVE_REFUSED dead local proxy ({dead_proxy}); refresh HTTP_PROXY/HTTPS_PROXY before starting")
+            return 2
+    env = _merge_no_proxy(dict(os.environ, WBAGENT_STATE=str(STATE)))
     with open(STATE / f"serve-{time.strftime('%Y%m%dT%H%M%S')}.out", "ab") as out:
         p = subprocess.Popen([sys.executable, "-B", str(HERE / "wbagent.py"), "serve", *args], env=env,
                              stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
