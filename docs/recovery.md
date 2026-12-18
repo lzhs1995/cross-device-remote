@@ -8,8 +8,8 @@ Run `xdev health`, then read the original request/job state. Diagnose these sepa
 
 | Observation | Next action |
 | --- | --- |
-| `SERVER_DOWN` | Inspect the Mac service log and TTL. Start the configured service with `xdev serve`; verify a fresh Windows poll before submitting. |
-| `AGENT_STALE` | Check Windows login/sleep state, its agent log, configured address, Tailscale route, and server allowlist. Preserve queued requests. |
+| `SERVER_DOWN` | Check `rendezvous:` in `xdev health`, `server.log`, `tailscale status`, and TTL first (do not misreport a dead local `HTTPS_PROXY` or exited Mac server as Windows offline). Start with an active proxy via `xdev serve`; confirm a fresh Windows poll before submitting probes. |
+| `AGENT_STALE` | Check `tailscale status` (`idle`/`active` vs `offline`) and `rendezvous:` in `xdev health` first. If `RENDEZVOUS` failed (`proxyconnect ... connection refused`), self-heal with `xdev serve --restart-stale-rendezvous` under an active proxy; otherwise inspect Windows login/sleep state, agent log, route, and allowlist. Preserve queued requests without resubmitting. |
 | `OK (agent busy...)` with old polling | Treat it as queue evidence, not proof of current reachability. Inspect the cursor and original job evidence. |
 | `run` returns 124 | Use `xdev result ORIGINAL_ID`. Do not repeat `run`. |
 | Detached work is still running | Use `xdev tail ORIGINAL_NAME` or `xdev wait ORIGINAL_NAME --max 3600`. Do not repeat `detach`. |
@@ -23,7 +23,9 @@ A server TTL must cover the planned batch or have a coordinated maintenance boun
 
 The optional Windows installer autostart/watchdog is recovery support, not a guarantee of uninterrupted service. Check its logs and installed task definitions on the target machine. Do not reset a request cursor, delete unknown tasks, or restart another owner's active process to make health output look clean.
 
-Keep the actual Tailscale addresses and any discovery configuration in private configuration. When a VPN or proxy interferes, inspect the effective route and TUN exclusions on both ends. Apply only the deployment's approved changes; do not overwrite the user's entire proxy configuration.
+Keep the actual Tailscale addresses and any discovery configuration in private configuration. When a VPN or proxy interferes, inspect the effective route and TUN exclusions on both ends. `xdev serve` automatically includes `127.0.0.1,localhost,::1,100.64.0.0/10` in `NO_PROXY` and refuses a dead loopback `HTTP_PROXY`/`HTTPS_PROXY` (`127.0.0.1:<port>` connection refused) so a closed proxy port is not baked into a background daemon. Apply only the deployment's approved changes; do not overwrite the user's entire proxy configuration.
+
+When `state_dir` (or a link to it) sits inside a macOS-protected folder such as `~/Documents` and a read fails with `Operation not permitted` (`EPERM`), resolve `realpath` first, check whether the same host application (`cmux` / terminal) already read files in that folder during the current session, and retry 1–2 read-only opens spaced by 1–3 seconds on the sanctioned path before claiming a persistent macOS Privacy & Security (`TCC`) block. Never route around a permission check through another host session.
 
 ## Windows and RStudio boundaries
 

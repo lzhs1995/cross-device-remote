@@ -8,8 +8,8 @@
 
 | 觀察 | 下一步 |
 | --- | --- |
-| `SERVER_DOWN` | 查 Mac 服務記錄與 TTL；以 `xdev serve` 啟動已設定的服務，確認 Windows 出現新輪詢後才提交。 |
-| `AGENT_STALE` | 查 Windows 登入／睡眠、agent 記錄、目前位址、Tailscale 路由及服務允許清單；保留既有排隊請求。 |
+| `SERVER_DOWN` | 先看 `xdev health` 的 `rendezvous:`、`server.log`、`tailscale status` 與 TTL（嚴禁未核 `server.log` 即把本機失效 `HTTPS_PROXY` 或 Mac 服務退出誤報為 Windows 離線）；在有效代理環境以 `xdev serve` 啟動服務，確認 Windows 出現新輪詢後才提交探針。 |
+| `AGENT_STALE` | 先核對 `tailscale status`（`idle`/`active` 或 `offline`）與 `rendezvous:` 狀態；若屬 `RENDEZVOUS` 本地代理拒絕連線（`proxyconnect ... connection refused`），在有效代理下執行 `xdev serve --restart-stale-rendezvous` 自癒，否則再查 Windows 登入／睡眠、agent 記錄、路由與允許清單；保留既有排隊請求，嚴禁重提。 |
 | 輪詢已舊，卻顯示 `OK (agent busy...)` | 這只代表佇列紀錄；查 cursor 與原 job 證據，不當作目前可達。 |
 | `run` 回傳 124 | 用 `xdev result ORIGINAL_ID`，不重跑 `run`。 |
 | 背景工作仍在執行 | 用 `xdev tail ORIGINAL_NAME` 或 `xdev wait ORIGINAL_NAME --max 3600`，不重跑 `detach`。 |
@@ -23,7 +23,9 @@
 
 Windows 安裝器提供的選用自啟與 watchdog 是恢復輔助，並不保證服務不中斷。請在目標機器核對實際任務定義及記錄。不要為了讓健康畫面變乾淨而重設 cursor、刪除未知任務或重啟他方正在使用的程序。
 
-真實 Tailscale 位址及位址發現設定放在私有設定檔。VPN／代理干擾時，核兩端實際路由與 TUN 排除規則，只套用該部署已授權的變更，不整份覆寫使用者代理設定。
+真實 Tailscale 位址及位址發現設定放在私有設定檔。VPN／代理干擾時，核兩端實際路由與 TUN 排除規則；`xdev serve` 會自動將 `127.0.0.1,localhost,::1,100.64.0.0/10` 併入 `NO_PROXY`，並在偵測到失效本機回環代理（`127.0.0.1:<port>` 拒絕連線）時拒絕啟動，避免把過期代理埠固化進背景服務。只套用該部署已授權的變更，不整份覆寫使用者代理設定。
+
+當 `state_dir`（或其符號連結目標）位於 `~/Documents` 等 macOS 受保護目錄且單次讀取出現 `Operation not permitted`（`EPERM`）時，先以 `realpath` 展開實際落點、核對同一宿主程式（如 `cmux`／終端機）於本工作階段是否曾成功讀取同目錄，並在原受支援路徑間隔 1–3 秒執行 1–2 次唯讀重試（嚴禁借用其他宿主繞行），區分背景 APFS 壓縮／瞬時競爭與持續性 macOS 系統權限（`TCC`）攔截。
 
 ## Windows 與 RStudio 邊界
 

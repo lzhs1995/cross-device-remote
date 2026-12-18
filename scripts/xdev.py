@@ -15,7 +15,9 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="xdev", description="Mac → Windows remote execution over the wbagent channel")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("health", help="server / agent / queue state in one screen")
-    sub.add_parser("serve", help="start the Mac server with config serve_args if it is not running")
+    p_serve = sub.add_parser("serve", help="start the Mac server with config serve_args if it is not running")
+    p_serve.add_argument("--restart-stale-rendezvous", action="store_true",
+                         help="restart a running server only when polling is stale and server.log shows the latest RENDEZVOUS failed")
     p = sub.add_parser("run", help="run a short PowerShell job (<= a few minutes) and print its output")
     p.add_argument("file", nargs="?")
     p.add_argument("-c", "--command")
@@ -88,7 +90,9 @@ def main(argv=None) -> int:
             return 3
     if a.cmd in ("health", "serve"):
         import xdev_health
-        return getattr(xdev_health, a.cmd)()
+        if a.cmd == "serve":
+            return xdev_health.serve(restart_stale_rendezvous=a.restart_stale_rendezvous)
+        return xdev_health.health()
     if a.cmd in ("run", "detach"):
         if not (a.file or a.command):
             ap.error(f"{a.cmd} needs a file or -c")
